@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en" data-theme="tavern">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cognicon</title>
+<link rel="icon" href="/icon.png">
+<link rel="stylesheet" href="/style.css">
+<script src="/cytoscape.js" defer></script>
+<script src="/app.js" defer></script>
+</head>
+<body>
+<main id="gate" hidden></main>
+<div id="table" hidden>
+  <header>
+    <div class="brand"><img src="/icon.png" alt=""><div><h1>Cognicon</h1><p data-t="TTRPG Relationship Tracker"></p></div></div>
+    <h2 id="who" hidden></h2>
+    <select id="campaign" data-t-aria-label="Campaign"></select>
+    <button id="new-campaign" class="gm plus" data-t-title="New campaign" data-t-aria-label="New campaign"></button>
+    <span class="grow"></span>
+    <button id="import" class="gm" data-t="Import from Foundry"></button>
+    <button id="player-view" class="gm" data-t="Player view"></button>
+    <button id="settings" class="quiet" data-t="Settings"></button>
+    <button id="theme" role="switch" data-t-title="Light or dark" data-t-aria-label="Dark mode"><i></i></button>
+    <button id="logout" class="hosted quiet" data-t="Log out"></button>
+  </header>
+  <nav>
+    <input id="search" type="search" data-t-placeholder="Search names" data-t-aria-label="Search names">
+    <div id="kinds" role="group" data-t-aria-label="Show"></div>
+    <label class="check"><input id="connected" type="checkbox"><span data-t="Only entries with relations"></span></label>
+    <div id="tree"></div>
+    <p id="outside" class="gm" data-t="Drag to arrange, right-click for more"></p>
+    <div id="actions"><button id="add" class="gm green" aria-haspopup="menu" data-t="Add new +"></button></div>
+    <button id="about" class="notice" data-t="© 2027 Ultima Nobis, open source (AGPL-3.0)"></button>
+  </nav>
+  <section id="board">
+    <div id="map" data-t-aria-label="Relation map"></div>
+    <p id="empty" hidden></p>
+    <div id="tools"><button id="hidden" class="quiet" aria-haspopup="menu" hidden></button><button id="reset" class="quiet" data-t-title="Put everything back where your GM placed it" data-t="Reset layout" hidden></button><button id="fit" class="quiet" data-t="Fit"></button><button id="arrange" class="quiet" data-t="Arrange"></button></div>
+    <ul id="legend"></ul>
+  </section>
+  <aside id="detail" hidden></aside>
+</div>
+<dialog id="dialog"></dialog>
+<div id="menu" role="menu" popover="manual"></div>
+<div id="toast" role="status" popover="manual"></div>
+</body>
+</html>

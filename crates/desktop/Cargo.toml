@@ -1,0 +1,17 @@
+[package]
+name = "cognicon"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+cognicon-server = { path = "../server" }
+anyhow = "1"
+axum = "0.8"
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["net", "rt-multi-thread"] }
+open = "5.4.5"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }

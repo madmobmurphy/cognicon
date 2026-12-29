@@ -1,0 +1,435 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2027 Ultima Nobis
+use axum::{body::Body, extract::ConnectInfo, http::{header, Request, StatusCode}, Router};
+use cognicon_server::{app, auth, tls, App, Mode};
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+use tower::ServiceExt;
+
+struct Client { router: Router, cookie: Option<String>, ip: [u8; 4] }
+struct Reply { status: StatusCode, headers: axum::http::HeaderMap, body: Vec<u8> }
+impl Reply {
+    fn json(&self) -> Value { serde_json::from_slice(&self.body).unwrap_or(Value::Null) }
+    fn text(&self) -> String { String::from_utf8_lossy(&self.body).into_owned() }
+}
+
+impl Client {
+    fn new(router: &Router) -> Self { Client { router: router.clone(), cookie: None, ip: [10, 0, 0, 1] } }
+    async fn send(&mut self, method: &str, path: &str, body: Option<Value>, extra: &[(&str, &str)]) -> Reply {
+        let mut r = Request::builder().method(method).uri(path);
+        if let Some(c) = &self.cookie { r = r.header(header::COOKIE, c); }
+        for (k, v) in extra { r = r.header(*k, *v); }
+        let body = match body {
+            Some(b) => { r = r.header(header::CONTENT_TYPE, "application/json"); Body::from(b.to_string()) }
+            None => Body::empty(),
+        };
+        let mut req = r.body(body).unwrap();
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::from((self.ip, 5000))));
+        let res = self.router.clone().oneshot(req).await.unwrap();
+        if let Some(c) = res.headers().get(header::SET_COOKIE) {
+            self.cookie = Some(c.to_str().unwrap().split(';').next().unwrap().to_owned());
+        }
+        let (parts, body) = res.into_parts();
+        Reply { status: parts.status, headers: parts.headers, body: axum::body::to_bytes(body, 1 << 24).await.unwrap().to_vec() }
+    }
+    async fn upload(&mut self, method: &str, path: &str, bytes: &[u8]) -> Reply {
+        let r = Request::builder().method(method).uri(path).header("x-relations", "1").header(header::COOKIE, self.cookie.as_ref().unwrap());
+        let res = self.router.clone().oneshot(r.body(Body::from(bytes.to_vec())).unwrap()).await.unwrap();
+        let (parts, body) = res.into_parts();
+        Reply { status: parts.status, headers: parts.headers, body: axum::body::to_bytes(body, 1 << 24).await.unwrap().to_vec() }
+    }
+    async fn get(&mut self, path: &str) -> Reply { self.send("GET", path, None, &[]).await }
+    async fn post(&mut self, path: &str, body: Value) -> Reply {
+        self.send("POST", path, Some(body), &[("x-relations", "1")]).await
+    }
+}
+
+const PW: &str = "correct horse battery";
+
+fn hosted() -> (tempfile::TempDir, App, Router) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = App::open(dir.path(), Mode::Hosted { foundry: None, foundry_url: None }).unwrap();
+    let router = app(state.clone());
+    (dir, state, router)
+}
+
+async fn gm(state: &App, router: &Router) -> Client {
+    gm_with_code(state, router).await.0
+}
+
+async fn gm_with_code(state: &App, router: &Router) -> (Client, String) {
+    let mut c = Client::new(router);
+    let code = state.setup_code().unwrap();
+    let r = c.post("/api/setup", json!({"code": code, "name": "Gm", "password": PW})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let secret = c.post("/api/2fa/enroll", json!({})).await.json()["secret"].as_str().unwrap().to_owned();
+    let code = auth::code_now(&secret).unwrap();
+    let r = c.post("/api/2fa/confirm", json!({"code": code})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    (c, code)
+}
+
+async fn player(gm: &mut Client, router: &Router) -> Client {
+    assert_eq!(gm.post("/api/users", json!({"name": "Pia", "password": PW})).await.status, 200);
+    let mut p = Client::new(router);
+    assert_eq!(p.post("/api/login", json!({"name": "Pia", "password": PW})).await.status, 200);
+    p
+}
+
+#[tokio::test]
+async fn everything_needs_a_login() {
+    let (_d, _s, router) = hosted();
+    let mut c = Client::new(&router);
+    for p in ["/api/campaigns", "/api/campaigns/1/graph", "/api/users", "/api/campaigns/1/entities/1/image", "/api/foundry/worlds"] {
+        assert_eq!(c.get(p).await.status, 401, "{p}");
+    }
+}
+
+#[tokio::test]
+async fn setup_needs_the_code_and_works_once() {
+    let (_d, s, router) = hosted();
+    let mut c = Client::new(&router);
+    assert_eq!(c.post("/api/setup", json!({"code": "wrong", "name": "X", "password": PW})).await.status, 403);
+    gm(&s, &router).await;
+    assert!(s.setup_code().is_none());
+    assert_eq!(c.post("/api/setup", json!({"code": "", "name": "X", "password": PW})).await.status, 403);
+}
+
+#[tokio::test]
+async fn gm_is_powerless_until_two_factor_is_on() {
+    let (_d, s, router) = hosted();
+    let mut c = Client::new(&router);
+    c.post("/api/setup", json!({"code": s.setup_code().unwrap(), "name": "Gm", "password": PW})).await;
+    assert_eq!(c.post("/api/campaigns", json!({"name": "E"})).await.status, 403);
+}
+
+#[tokio::test]
+async fn gm_login_needs_a_fresh_code() {
+    let (_d, s, router) = hosted();
+    let (_, used) = gm_with_code(&s, &router).await;
+    let mut c = Client::new(&router);
+    let r = c.post("/api/login", json!({"name": "gm", "password": PW})).await;
+    assert_eq!((r.status.as_u16(), r.json()["need_code"].clone()), (401, json!(true)));
+    // The code used for enrolment must not be replayable.
+    assert_eq!(c.post("/api/login", json!({"name": "gm", "password": PW, "code": used})).await.status, 401);
+    // Once the clock moves on, the next code works, and the used one still does not.
+    let secret = s.auth.totp_secret_for_test("Gm");
+    let mut fresh = auth::code_now(&secret).unwrap();
+    while fresh == used {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        fresh = auth::code_now(&secret).unwrap();
+    }
+    assert_eq!(c.post("/api/login", json!({"name": "gm", "password": PW, "code": used})).await.status, 401);
+    assert_eq!(c.post("/api/login", json!({"name": "gm", "password": PW, "code": fresh})).await.status, 200);
+}
+
+#[tokio::test]
+async fn players_cannot_edit_or_see_secrets() {
+    let (_d, s, router) = hosted();
+    let mut g = gm(&s, &router).await;
+    let c = g.post("/api/campaigns", json!({"name": "E"})).await.json()["id"].as_i64().unwrap();
+    let e = g.post(&format!("/api/campaigns/{c}/entities"), json!({"name": "Lich", "kind": "enemy"})).await.json()["id"].as_i64().unwrap();
+    let mut p = player(&mut g, &router).await;
+    let graph = p.get(&format!("/api/campaigns/{c}/graph")).await;
+    assert_eq!(graph.status, 200);
+    assert!(!graph.text().contains("Lich"));
+    assert_eq!(p.get(&format!("/api/campaigns/{c}/entities/{e}/image")).await.status, 404);
+    assert_eq!(p.post(&format!("/api/campaigns/{c}/entities"), json!({"name": "X"})).await.status, 403);
+    assert_eq!(p.post("/api/users", json!({"name": "Evil", "password": PW})).await.status, 403);
+    assert_eq!(p.get("/api/foundry/worlds").await.status, 403);
+}
+
+#[tokio::test]
+async fn cross_site_writes_are_refused() {
+    let (_d, s, router) = hosted();
+    let mut g = gm(&s, &router).await;
+    let r = g.send("POST", "/api/campaigns", Some(json!({"name": "E"})), &[]).await;
+    assert_eq!(r.status, 403);
+}
+
+#[tokio::test]
+async fn password_guessing_is_throttled_per_address() {
+    let (_d, s, router) = hosted();
+    let mut g = gm(&s, &router).await;
+    player(&mut g, &router).await;
+    let mut bot = Client::new(&router);
+    bot.ip = [6, 6, 6, 6];
+    for _ in 0..8 {
+        assert_eq!(bot.post("/api/login", json!({"name": "Pia", "password": "wrong password"})).await.status, 401);
+    }
+    assert_eq!(bot.post("/api/login", json!({"name": "Pia", "password": PW})).await.status, 429);
+    // The real player on another address is not locked out by the bot.
+    let mut real = Client::new(&router);
+    assert_eq!(real.post("/api/login", json!({"name": "Pia", "password": PW})).await.status, 200);
+}
+
+#[tokio::test]
+async fn logout_and_user_removal_end_sessions() {
+    let (_d, s, router) = hosted();
+    let mut g = gm(&s, &router).await;
+    let mut p = player(&mut g, &router).await;
+    let id = g.get("/api/users").await.json().as_array().unwrap().iter().find(|u| u["name"] == "Pia").unwrap()["id"].as_i64().unwrap();
+    assert_eq!(p.get("/api/campaigns").await.status, 200);
+    let r = g.send("DELETE", &format!("/api/users/{id}"), None, &[("x-relations", "1")]).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(p.get("/api/campaigns").await.status, 401);
+    let old = g.cookie.clone();
+    g.post("/api/logout", json!({})).await;
+    g.cookie = old;
+    assert_eq!(g.get("/api/campaigns").await.status, 401);
+}
+
+#[tokio::test]
+async fn weak_passwords_are_rejected() {
+    let (_d, s, router) = hosted();
+    let mut g = gm(&s, &router).await;
+    assert_eq!(g.post("/api/users", json!({"name": "Bo", "password": "short"})).await.status, 400);
+}
+
+#[tokio::test]
+async fn cookies_and_headers_are_hardened() {
+    let (_d, s, router) = hosted();
+    let mut c = Client::new(&router);
+    let r = c.post("/api/setup", json!({"code": s.setup_code().unwrap(), "name": "Gm", "password": PW})).await;
+    let cookie = r.headers[header::SET_COOKIE].to_str().unwrap();
+    for part in ["__Host-", "HttpOnly", "Secure", "SameSite=Strict", "Path=/"] { assert!(cookie.contains(part), "{part}"); }
+    let r = c.get("/api/state").await;
+    for h in ["content-security-policy", "x-content-type-options", "strict-transport-security", "x-robots-tag", "referrer-policy"] {
+        assert!(r.headers.contains_key(h), "{h}");
+    }
+}
+
+#[tokio::test]
+async fn known_ai_scrapers_are_refused() {
+    let (_d, _s, router) = hosted();
+    let mut c = Client::new(&router);
+    for ua in ["GPTBot/1.2", "ClaudeBot/1.0", "CCBot/2.0"] {
+        assert_eq!(c.send("GET", "/", None, &[("user-agent", ua)]).await.status, 403, "{ua}");
+    }
+}
+
+#[tokio::test]
+async fn secrets_are_not_stored_in_the_clear() {
+    let (d, s, router) = hosted();
+    let g = gm(&s, &router).await;
+    let token = g.cookie.unwrap().split('=').nth(1).unwrap().to_owned();
+    for f in std::fs::read_dir(d.path()).unwrap().flatten().filter(|f| f.path().is_file()) {
+        let bytes = String::from_utf8_lossy(&std::fs::read(f.path()).unwrap()).into_owned();
+        assert!(!bytes.contains(PW) && !bytes.contains(&token), "{:?}", f.path());
+    }
+}
+
+#[tokio::test]
+async fn local_mode_needs_its_launch_token() {
+    let d = tempfile::tempdir().unwrap();
+    let router = app(App::open(d.path(), Mode::Local { token: "launch-token".into() }).unwrap());
+    let mut c = Client::new(&router);
+    assert_eq!(c.get("/api/campaigns").await.status, 401);
+    c.cookie = Some("cognicon-local=launch-token".into());
+    assert_eq!(c.get("/api/campaigns").await.status, 200);
+}
+
+#[tokio::test]
+async fn imports_a_foundry_folder_with_images() {
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/foundry");
+    let d = tempfile::tempdir().unwrap();
+    let state = App::open(d.path(), Mode::Hosted { foundry: Some(fixture.into()), foundry_url: None }).unwrap();
+    let router = app(state.clone());
+    let mut g = gm(&state, &router).await;
+    assert_eq!(g.get("/api/foundry/worlds").await.json()[0]["id"], "emberfall");
+    let c = g.post("/api/campaigns", json!({"name": "E"})).await.json()["id"].as_i64().unwrap();
+    let r = g.post(&format!("/api/campaigns/{c}/import"), json!({"world": "emberfall"})).await;
+    assert_eq!(r.json()["entities"], 504, "{}", r.text());
+    let graph = g.get(&format!("/api/campaigns/{c}/graph")).await.json();
+    let voss = graph["entities"].as_array().unwrap().iter().find(|e| e["name"] == "Voss").unwrap().clone();
+    let img = g.get(&format!("/api/campaigns/{c}/entities/{}/image", voss["id"])).await;
+    assert_eq!((img.status.as_u16(), img.headers[header::CONTENT_TYPE].to_str().unwrap()), (200, "image/png"));
+}
+
+#[tokio::test]
+async fn tls_negotiates_hybrid_post_quantum_and_refuses_classical() {
+    use rustls::{crypto::aws_lc_rs, pki_types::ServerName, ClientConfig, ClientConnection, NamedGroup, RootCertStore, ServerConnection};
+    use std::sync::Arc;
+    let d = tempfile::tempdir().unwrap();
+    let (cert, key) = tls::self_signed(d.path(), &["localhost".into()]).unwrap();
+    let server = Arc::new(tls::server_config(&cert, &key, false).unwrap());
+    let mut roots = RootCertStore::empty();
+    for c in tls::read_certs(&cert).unwrap() { roots.add(c).unwrap(); }
+    let handshake = |groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>| {
+        let provider = rustls::crypto::CryptoProvider { kx_groups: groups, ..aws_lc_rs::default_provider() };
+        let cfg = ClientConfig::builder_with_provider(Arc::new(provider)).with_safe_default_protocol_versions().unwrap()
+            .with_root_certificates(roots.clone()).with_no_client_auth();
+        let mut c = ClientConnection::new(Arc::new(cfg), ServerName::try_from("localhost").unwrap()).unwrap();
+        let mut s = ServerConnection::new(server.clone()).unwrap();
+        for _ in 0..6 {
+            let mut buf = Vec::new();
+            while c.wants_write() { c.write_tls(&mut buf).unwrap(); }
+            let mut r = &buf[..];
+            while !r.is_empty() { s.read_tls(&mut r).unwrap(); s.process_new_packets().map_err(|_| ())?; }
+            let mut buf = Vec::new();
+            while s.wants_write() { s.write_tls(&mut buf).unwrap(); }
+            let mut r = &buf[..];
+            while !r.is_empty() { c.read_tls(&mut r).unwrap(); c.process_new_packets().map_err(|_| ())?; }
+        }
+        s.negotiated_key_exchange_group().map(|g| g.name()).ok_or(())
+    };
+    assert_eq!(handshake(vec![aws_lc_rs::kx_group::X25519MLKEM768]), Ok(NamedGroup::X25519MLKEM768));
+    assert!(handshake(vec![aws_lc_rs::kx_group::X25519]).is_err());
+}
+
+#[tokio::test]
+async fn licence_notice_is_public() {
+    let (_d, _s, router) = hosted();
+    let mut c = Client::new(&router);
+    let page = c.get("/").await.text();
+    assert!(page.contains("Cognicon") && page.contains("2027 Ultima Nobis"));
+    let r = c.get("/licenses.txt").await;
+    assert_eq!(r.status, 200);
+    for part in ["GNU AFFERO GENERAL PUBLIC LICENSE", "Copyright (C) 2027 Ultima Nobis", "cytoscape", "SIL OPEN FONT LICENSE"] {
+        assert!(r.text().to_lowercase().contains(&part.to_lowercase()), "{part}");
+    }
+}
+
+#[tokio::test]
+async fn gm_can_preview_a_player_view_without_leaks() {
+    let (_d, s, router) = hosted();
+    let mut g = gm(&s, &router).await;
+    let c = g.post("/api/campaigns", json!({"name": "E"})).await.json()["id"].as_i64().unwrap();
+    let base = format!("/api/campaigns/{c}");
+    let mira = g.post(&format!("{base}/entities"), json!({"name": "Mira", "kind": "player"})).await.json()["id"].as_i64().unwrap();
+    g.post(&format!("{base}/entities"), json!({"name": "Lich", "kind": "enemy"})).await;
+    assert!(g.get(&format!("{base}/graph")).await.text().contains("Lich"));
+    let party = g.get(&format!("{base}/graph?player=true")).await.text();
+    assert!(!party.contains("Lich") && !party.contains("Mira"));
+    let own = g.get(&format!("{base}/graph?player=true&character={mira}")).await.text();
+    assert!(own.contains("Mira") && !own.contains("Lich"));
+    // A player must not use it to look up a hidden character.
+    let mut p = player(&mut g, &router).await;
+    let r = p.get(&format!("{base}/graph?character={mira}")).await;
+    assert!(r.status == 403 && !r.text().contains("Mira"));
+}
+
+#[tokio::test]
+async fn campaign_files_carry_pictures_and_are_gm_only() {
+    let (_d, s, router) = hosted();
+    let mut g = gm(&s, &router).await;
+    let c = g.post("/api/campaigns", json!({"name": "Emberfall / 1"})).await.json()["id"].as_i64().unwrap();
+    let e = g.post(&format!("/api/campaigns/{c}/entities"), json!({"name": "Voss", "kind": "npc"})).await.json()["id"].as_i64().unwrap();
+    let png = include_bytes!("../../core/tests/fixtures/foundry/Data/worlds/emberfall/art/voss-token.png");
+    assert_eq!(g.upload("PUT", &format!("/api/campaigns/{c}/entities/{e}/image"), png).await.status, 200);
+
+    let file = g.get(&format!("/api/campaigns/{c}/export")).await;
+    assert_eq!(file.status, 200);
+    let name = file.headers[header::CONTENT_DISPOSITION].to_str().unwrap();
+    assert!(name.contains("Emberfall-1.cognicon"), "{name}");
+
+    let r = g.upload("POST", "/api/campaigns/import-file", &file.body).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let copy = r.json()["ids"][0].as_i64().unwrap();
+    assert_ne!(copy, c);
+    let id = g.get(&format!("/api/campaigns/{copy}/graph")).await.json()["entities"][0]["id"].clone();
+    assert_eq!(g.get(&format!("/api/campaigns/{copy}/entities/{id}/image")).await.body, png);
+
+    assert_eq!(g.upload("POST", "/api/campaigns/import-file", b"not a campaign").await.status, 400);
+    let mut p = player(&mut g, &router).await;
+    assert_eq!(p.get(&format!("/api/campaigns/{c}/export")).await.status, 403);
+    assert_eq!(p.upload("POST", "/api/campaigns/import-file", &file.body).await.status, 403);
+    assert_eq!(g.get("/api/campaigns").await.json().as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn gm_chooses_what_to_import() {
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/foundry");
+    let d = tempfile::tempdir().unwrap();
+    let state = App::open(d.path(), Mode::Hosted { foundry: Some(fixture.into()), foundry_url: None }).unwrap();
+    let router = app(state.clone());
+    let mut g = gm(&state, &router).await;
+    let c = g.post("/api/campaigns", json!({"name": "E"})).await.json()["id"].as_i64().unwrap();
+    let base = format!("/api/campaigns/{c}");
+    let find = |p: &Value, n: &str| p["entities"].as_array().unwrap().iter().find(|e| e["name"] == n).unwrap().clone();
+    let preview = g.post(&format!("{base}/import/preview"), json!({"world": "emberfall"})).await.json();
+    assert_eq!(preview["entities"].as_array().unwrap().len(), 504);
+    assert_eq!(find(&preview, "Voss")["status"], "new");
+    assert_eq!(g.get(&format!("{base}/graph")).await.json()["entities"], json!([]), "a preview must not import");
+    let r = g.post(&format!("{base}/import"), json!({"world": "emberfall", "only": [find(&preview, "Voss")["id"]]})).await.json();
+    assert_eq!(r, json!({"entities": 1, "folders": 2, "images": 1}));
+    let preview = g.post(&format!("{base}/import/preview"), json!({"world": "emberfall"})).await.json();
+    assert_eq!((&find(&preview, "Voss")["status"], &find(&preview, "Mira")["status"]), (&json!("present"), &json!("skipped")));
+    let folder = format!("{base}/folders/{}", g.get(&format!("{base}/graph")).await.json()["folders"][0]["id"]);
+    let mut p = player(&mut g, &router).await;
+    assert_eq!(p.post(&format!("{base}/import/preview"), json!({"world": "emberfall"})).await.status, 403);
+    assert_eq!(p.send("DELETE", &folder, None, &[("x-relations", "1")]).await.status, 403);
+    assert_eq!(g.send("DELETE", &folder, None, &[("x-relations", "1")]).await.status, 200);
+}
+
+#[tokio::test]
+async fn only_the_gm_manages_campaigns_and_deleting_removes_pictures() {
+    let (d, s, router) = hosted();
+    let mut g = gm(&s, &router).await;
+    let c = g.post("/api/campaigns", json!({"name": "E"})).await.json()["id"].as_i64().unwrap();
+    let e = g.post(&format!("/api/campaigns/{c}/entities"), json!({"name": "Voss"})).await.json()["id"].as_i64().unwrap();
+    let png = include_bytes!("../../core/tests/fixtures/foundry/Data/worlds/emberfall/art/voss-token.png");
+    g.upload("PUT", &format!("/api/campaigns/{c}/entities/{e}/image"), png).await;
+    let pictures = || std::fs::read_dir(d.path().join("images")).unwrap().count();
+    assert_eq!(pictures(), 1);
+    let (path, own) = (format!("/api/campaigns/{c}"), [("x-relations", "1")]);
+    let mut p = player(&mut g, &router).await;
+    assert_eq!(p.send("PUT", &path, Some(json!({"name": "Mine"})), &own).await.status, 403);
+    assert_eq!(p.send("DELETE", &path, None, &own).await.status, 403);
+    assert_eq!(g.send("PUT", &path, Some(json!({"name": "New"})), &own).await.status, 200);
+    assert_eq!(g.get("/api/campaigns").await.json()[0]["name"], "New");
+    assert_eq!(g.send("DELETE", &path, None, &own).await.status, 200);
+    assert_eq!((g.get("/api/campaigns").await.json(), pictures()), (json!([]), 0));
+}
+
+#[tokio::test]
+async fn chosen_campaigns_travel_in_one_file() {
+    let (_d, s, router) = hosted();
+    let mut g = gm(&s, &router).await;
+    let png = include_bytes!("../../core/tests/fixtures/foundry/Data/worlds/emberfall/art/voss-token.png");
+    for name in ["A", "B", "C"] {
+        let c = g.post("/api/campaigns", json!({"name": name})).await.json()["id"].as_i64().unwrap();
+        let e = g.post(&format!("/api/campaigns/{c}/entities"), json!({"name": format!("Hero {name}")})).await.json()["id"].as_i64().unwrap();
+        g.upload("PUT", &format!("/api/campaigns/{c}/entities/{e}/image"), png).await;
+    }
+    let file = g.get("/api/campaigns/export?ids=1,3").await;
+    assert_eq!(file.status, 200, "{}", file.text());
+    let r = g.upload("POST", "/api/campaigns/import-file", &file.body).await;
+    assert_eq!(r.json(), json!({"ids": [4, 5]}), "{}", r.text());
+    let graph = g.get("/api/campaigns/5/graph").await.json();
+    assert_eq!(graph["entities"][0]["name"], "Hero C");
+    assert_eq!(g.get(&format!("/api/campaigns/5/entities/{}/image", graph["entities"][0]["id"])).await.body, png);
+    assert_eq!(g.get("/api/campaigns/export?ids=").await.status, 400);
+    assert_eq!(g.get("/api/campaigns/export?ids=1,99").await.status, 400);
+    let mut p = player(&mut g, &router).await;
+    assert_eq!(p.get("/api/campaigns/export?ids=1").await.status, 403);
+    assert_eq!(p.post("/api/campaigns/1/folders", json!({"name": "x"})).await.status, 403);
+    assert_eq!(p.post("/api/campaigns/1/move", json!({"ids": [1], "folder": null})).await.status, 403);
+    assert_eq!(p.post("/api/campaigns/1/place", json!({"what": "entry", "ids": [1], "parent": null})).await.status, 403);
+    assert_eq!(p.post("/api/campaigns/1/sort", json!({"folder": null})).await.status, 403);
+    assert_eq!(p.send("PUT", "/api/campaigns/1/folders/1", Some(json!({"name": "X"})), &[("x-relations", "1")]).await.status, 403);
+    assert_eq!(p.post("/api/campaigns/1/categories", json!({"name": "Gods", "color": "#2fa39a"})).await.status, 403);
+}
+
+#[tokio::test]
+async fn importing_again_does_not_bring_back_folders_of_moved_entries() {
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/foundry");
+    let d = tempfile::tempdir().unwrap();
+    let state = App::open(d.path(), Mode::Hosted { foundry: Some(fixture.into()), foundry_url: None }).unwrap();
+    let router = app(state.clone());
+    let mut g = gm(&state, &router).await;
+    g.post("/api/campaigns", json!({"name": "E"})).await;
+    let preview = g.post("/api/campaigns/1/import/preview", json!({"world": "emberfall"})).await.json();
+    let voss = preview["entities"].as_array().unwrap().iter().find(|e| e["name"] == "Voss").unwrap()["id"].clone();
+    let import = json!({"world": "emberfall", "only": [voss]});
+    g.post("/api/campaigns/1/import", import.clone()).await;
+    let before = g.get("/api/campaigns/1/graph").await.json();
+    let own = g.post("/api/campaigns/1/folders", json!({"name": "Mine"})).await.json()["id"].clone();
+    assert_eq!(g.post("/api/campaigns/1/move", json!({"ids": [before["entities"][0]["id"]], "folder": own})).await.status, 200);
+    for f in before["folders"].as_array().unwrap() {
+        g.send("DELETE", &format!("/api/campaigns/1/folders/{}", f["id"]), None, &[("x-relations", "1")]).await;
+    }
+    g.post("/api/campaigns/1/import", import).await;
+    let after = g.get("/api/campaigns/1/graph").await.json();
+    assert_eq!((after["folders"].as_array().unwrap().len(), after["entities"][0]["folder"].clone()), (1, own));
+}
