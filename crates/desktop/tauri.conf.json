@@ -9,6 +9,7 @@
     "active": true,
     "targets": "all",
     "category": "Game",
+        "macOS": { "signingIdentity": "-" },
     "publisher": "Ultima Nobis",
     "copyright": "Copyright (C) 2027 Ultima Nobis",
     "license": "AGPL-3.0-or-later",
