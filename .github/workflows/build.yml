@@ -1,0 +1,39 @@
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, args: "" }
+          - { os: windows-latest, args: "" }
+          - { os: macos-latest, args: "--target universal-apple-darwin" }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev patchelf
+      - if: runner.os == 'macOS'
+        run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
+      - if: runner.os == 'Windows'
+        uses: ilammy/setup-nasm@v1
+      - run: cargo test --release -p cognicon-core -p cognicon-server
+      - run: npx --yes @tauri-apps/cli@2 build ${{ matrix.args }}
+        working-directory: crates/desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cognicon-${{ runner.os }}
+          path: |
+            target/**/bundle/**/*.AppImage
+            target/**/bundle/**/*.deb
+            target/**/bundle/**/*.rpm
+            target/**/bundle/**/*.msi
+            target/**/bundle/**/*-setup.exe
+            target/**/bundle/**/*.dmg
