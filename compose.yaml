@@ -1,0 +1,23 @@
+services:
+  relations:
+    build: .
+    image: cognicon
+    restart: unless-stopped
+    ports: ["8443:8443"]
+    environment:
+      HOSTNAMES: localhost            # names in the self-made certificate, comma separated
+      # SOURCE_URL: https://...       # only if you host a changed version
+      # FOUNDRY_DATA: /foundry        # with the volume below
+      # FOUNDRY_URL: https://foundry.example.com
+      # TLS_CERT: /certs/fullchain.pem
+      # TLS_KEY: /certs/privkey.pem
+    volumes:
+      - data:/data
+      # - /path/to/foundrydata:/foundry:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
+    pids_limit: 200
+volumes:
+  data:
