@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/core", "crates/server", "crates/desktop"]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 authors = ["Ultima Nobis"]
 license = "AGPL-3.0-or-later"

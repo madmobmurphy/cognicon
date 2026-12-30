@@ -47,7 +47,9 @@ Windows, macOS and Linux packages are also built by `.github/workflows/build.yml
     docker compose up -d --build
     docker compose logs relations      # shows the setup code on first start
 
-Open `https://<server>:8443`, enter the setup code and scan the QR code with an authenticator app. Add players under Settings, Player accounts.
+Open `https://<server>:8443`, enter the setup code and scan the QR code with an authenticator app. 
+
+**Accounts.** The GM adds players under Settings, Player accounts, with a temporary password, and can reset passwords, switch off two-factor login for a lost phone, or delete accounts there. Players choose their own password at the first login. Everyone can change their password and use two-factor login under Settings, My account; the GM account requires it.
 
 | Setting | Meaning |
 |---|---|
@@ -74,7 +76,8 @@ Entries deleted in Foundry stay on the map. Foundry's built-in icons are only av
 ## Security
 
 - TLS 1.3 with the X25519MLKEM768 hybrid key exchange. Certificates still use classical signatures, as browsers do not accept post-quantum ones yet.
-- Argon2id passwords, required two-factor login for the GM, login throttling, hashed session tokens.
+- Passwords are stored only as salted Argon2id hashes and session tokens only as SHA-256 hashes. Two-factor login is required for the GM and optional for players. Logins are throttled.
+- The keys for two-factor login are stored readable, because the server needs them to check codes. Protect the `data` volume and its backups.
 - The server removes hidden entries, hidden relations, GM notes, folders and alignment before anything is sent to a player.
 - Data on disk is not encrypted. Use disk encryption on the server if you need that.
 
