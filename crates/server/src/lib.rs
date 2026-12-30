@@ -259,10 +259,16 @@ fn source_url() -> String {
 }
 
 async fn state(State(app): State<App>, headers: HeaderMap) -> Reply {
+    let user = current_user(&app, &headers)?;
+    let limited = match &user {
+        Some(u) if !u.gm => app.store.linked_characters(u.id)?.is_some(),
+        _ => false,
+    };
     Ok(Json(json!({
         "local": matches!(app.mode, Mode::Local { .. }),
         "needs_setup": app.setup_code().is_some(),
-        "user": current_user(&app, &headers)?,
+        "user": user,
+        "limited": limited,
         "version": env!("CARGO_PKG_VERSION"),
         "source": source_url(),
     })))
@@ -358,20 +364,45 @@ async fn reset_two_factor(State(app): State<App>, _: Gm, UrlPath(id): UrlPath<i6
 }
 
 async fn users(State(app): State<App>, _: Gm) -> Reply {
-    Ok(Json(json!(app.auth.users()?)))
+    let mut all = Vec::new();
+    for user in app.auth.users()? {
+        let mut row = json!(user);
+        row["characters"] = json!(app.store.linked_characters(user.id)?);
+        all.push(row);
+    }
+    Ok(Json(json!(all)))
+}
+
+async fn characters(State(app): State<App>, _: Gm) -> Reply {
+    Ok(Json(json!(app.store.characters()?)))
+}
+
+#[derive(Deserialize)]
+struct Characters { ids: Vec<i64> }
+
+async fn link_characters(State(app): State<App>, _: Gm, UrlPath(id): UrlPath<i64>, Json(b): Json<Characters>) -> Reply {
+    if !app.auth.users()?.iter().any(|u| u.id == id && !u.gm) {
+        return Err(fail(StatusCode::BAD_REQUEST, "player not found"));
+    }
+    app.store.link_characters(id, &b.ids)?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn add_user(State(app): State<App>, _: Gm, Json(b): Json<Credentials>) -> Reply {
-    Ok(Json(json!({ "id": app.auth.create_user(&b.name, &b.password, false).await? })))
+    let id = app.auth.create_user(&b.name, &b.password, false).await?;
+    // The number of a deleted account can be used again; never take over its characters.
+    app.store.link_characters(id, &[])?;
+    Ok(Json(json!({ "id": id })))
 }
 
 async fn remove_user(State(app): State<App>, _: Gm, UrlPath(id): UrlPath<i64>) -> Reply {
     app.auth.delete_player(id)?;
+    app.store.link_characters(id, &[])?;
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn campaigns(State(app): State<App>, _: Member) -> Reply {
-    Ok(Json(json!(app.store.campaigns()?)))
+async fn campaigns(State(app): State<App>, Member(user): Member) -> Reply {
+    Ok(Json(json!(if viewer(&user) == Viewer::Gm { app.store.campaigns()? } else { app.store.player_campaigns(user.id)? })))
 }
 
 async fn add_campaign(State(app): State<App>, _: Gm, Json(b): Json<Name>) -> Reply {
@@ -408,6 +439,12 @@ async fn graph(State(app): State<App>, Member(user): Member, UrlPath(c): UrlPath
             return Err(fail(StatusCode::FORBIDDEN, "only the GM can do that"));
         }
         return Ok(Json(json!(app.store.character_graph(c, character)?)));
+    }
+    if real == Viewer::Player {
+        let (graph, own) = app.store.player_graph(c, user.id)?;
+        let mut answer = json!(graph);
+        answer["own"] = json!(own);
+        return Ok(Json(answer));
     }
     Ok(Json(json!(app.store.graph(c, if q.player { Viewer::Player } else { real })?)))
 }
@@ -539,7 +576,7 @@ async fn upload_image(State(app): State<App>, _: Gm, UrlPath((c, id)): UrlPath<(
 
 async fn image(State(app): State<App>, Member(user): Member, UrlPath((c, id)): UrlPath<(i64, i64)>) -> Reply<Response> {
     let missing = || fail(StatusCode::NOT_FOUND, "no image");
-    let graph = app.store.graph(c, viewer(&user))?;
+    let graph = if viewer(&user) == Viewer::Gm { app.store.graph(c, Viewer::Gm)? } else { app.store.player_graph(c, user.id)?.0 };
     let name = graph.entities.into_iter().find(|e| e.id == id).and_then(|e| e.image).ok_or_else(missing)?;
     let bytes = std::fs::read(app.images.join(name)).map_err(|_| missing())?;
     let (_, mime) = image_type(&bytes).ok_or_else(missing)?;
@@ -757,6 +794,8 @@ pub fn app(state: App) -> Router {
         .route("/api/users", get(users).post(add_user))
         .route("/api/users/{id}", delete(remove_user))
         .route("/api/users/{id}/password", put(reset_password))
+        .route("/api/users/{id}/characters", put(link_characters))
+        .route("/api/characters", get(characters))
         .route("/api/users/{id}/2fa", delete(reset_two_factor))
         .route("/api/password", post(change_password))
         .route("/api/2fa/disable", post(two_factor_off))

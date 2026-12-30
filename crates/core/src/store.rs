@@ -15,6 +15,15 @@ pub enum Viewer {
     Player,
 }
 
+/// A player character and the campaign it belongs to.
+#[derive(Debug, Clone, Serialize)]
+pub struct Character {
+    pub id: i64,
+    pub name: String,
+    pub campaign: i64,
+    pub campaign_name: String,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct EntityInput {
@@ -222,6 +231,10 @@ CREATE TABLE IF NOT EXISTS relations(
 CREATE TABLE IF NOT EXISTS skipped(
   campaign INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
   foundry_id TEXT NOT NULL, PRIMARY KEY(campaign, foundry_id));
+CREATE TABLE IF NOT EXISTS linked_users(user INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS linked_characters(
+  user INTEGER NOT NULL REFERENCES linked_users(user) ON DELETE CASCADE,
+  entity INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE, PRIMARY KEY(user, entity));
 ";
 
 fn kind_text(kind: Kind) -> &'static str {
@@ -692,7 +705,7 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
         let graph = Graph { categories, folders, entities, relations };
-        Ok(if viewer == Viewer::Player { graph.for_players(None) } else { graph })
+        Ok(if viewer == Viewer::Player { graph.for_players(&[]) } else { graph })
     }
 
     /// What the player of one character may see: that character and its revealed ties.
@@ -700,12 +713,68 @@ impl Store {
         let graph = self.graph(campaign, Viewer::Gm)?;
         let is_player = graph.entities.iter().any(|e| e.id == character && e.kind == Kind::Player && e.category.is_none());
         ensure!(is_player, "choose a player character");
-        let mut graph = graph.for_players(Some(character));
-        graph.relations.retain(|r| r.from == character || r.to == character);
-        let linked: HashSet<i64> = graph.relations.iter().flat_map(|r| [r.from, r.to]).collect();
-        graph.entities.retain(|e| e.id == character || linked.contains(&e.id));
-        graph.drop_unused_categories();
-        Ok(graph)
+        Ok(graph.for_characters(&[character]))
+    }
+
+    /// Every player character in every campaign.
+    pub fn characters(&self) -> Result<Vec<Character>> {
+        let db = self.db();
+        let mut q = db.prepare(
+            "SELECT e.id,e.name,c.id,c.name FROM entities e JOIN campaigns c ON c.id=e.campaign
+             WHERE e.kind='player' AND e.category IS NULL ORDER BY c.name COLLATE NOCASE,c.id,e.name COLLATE NOCASE",
+        )?;
+        let rows = q.query_map([], |r| Ok(Character { id: r.get(0)?, name: r.get(1)?, campaign: r.get(2)?, campaign_name: r.get(3)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Limits an account to these characters. An empty list lifts the limit.
+    pub fn link_characters(&self, user: i64, ids: &[i64]) -> Result<()> {
+        let known: HashSet<i64> = self.characters()?.into_iter().map(|c| c.id).collect();
+        ensure!(ids.iter().all(|id| known.contains(id)), "choose player characters only");
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM linked_users WHERE user=?1", [user])?;
+        if !ids.is_empty() {
+            tx.execute("INSERT INTO linked_users VALUES(?1)", [user])?;
+        }
+        for id in ids {
+            tx.execute("INSERT OR IGNORE INTO linked_characters VALUES(?1,?2)", [user, *id])?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    /// The characters an account is limited to, or `None` if it sees everything revealed.
+    /// The limit stays when its characters are deleted, so nobody suddenly sees more.
+    pub fn linked_characters(&self, user: i64) -> Result<Option<Vec<Character>>> {
+        let ids: HashSet<i64> = {
+            let db = self.db();
+            let limited: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM linked_users WHERE user=?1)", [user], |r| r.get(0))?;
+            if !limited {
+                return Ok(None);
+            }
+            let mut q = db.prepare("SELECT entity FROM linked_characters WHERE user=?1")?;
+            let ids = q.query_map([user], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            ids
+        };
+        Ok(Some(self.characters()?.into_iter().filter(|c| ids.contains(&c.id)).collect()))
+    }
+
+    /// What a player account may see, and which characters are its own if it is limited to some.
+    pub fn player_graph(&self, campaign: i64, user: i64) -> Result<(Graph, Option<Vec<i64>>)> {
+        let Some(linked) = self.linked_characters(user)? else {
+            return Ok((self.graph(campaign, Viewer::Player)?, None));
+        };
+        let own: Vec<i64> = linked.into_iter().filter(|c| c.campaign == campaign).map(|c| c.id).collect();
+        Ok((self.graph(campaign, Viewer::Gm)?.for_characters(&own), Some(own)))
+    }
+
+    /// Campaign names can be spoilers too, so a limited account only gets those of its characters.
+    pub fn player_campaigns(&self, user: i64) -> Result<Vec<Campaign>> {
+        let mut all = self.campaigns()?;
+        if let Some(linked) = self.linked_characters(user)? {
+            all.retain(|c| linked.iter().any(|own| own.campaign == c.id));
+        }
+        Ok(all)
     }
 
     pub fn set_folder_active(&self, campaign: i64, id: i64, active: bool) -> Result<()> {
@@ -837,9 +906,19 @@ impl Store {
 }
 
 impl Graph {
+    /// Keeps these characters, their revealed relations and whoever is at the other end.
+    fn for_characters(self, own: &[i64]) -> Self {
+        let mut graph = self.for_players(own);
+        graph.relations.retain(|r| own.contains(&r.from) || own.contains(&r.to));
+        let linked: HashSet<i64> = graph.relations.iter().flat_map(|r| [r.from, r.to]).collect();
+        graph.entities.retain(|e| own.contains(&e.id) || linked.contains(&e.id));
+        graph.drop_unused_categories();
+        graph
+    }
+
     /// Drops everything the GM has not revealed. `own` is visible to its own player regardless.
-    fn for_players(mut self, own: Option<i64>) -> Self {
-        self.entities.retain(|e| e.revealed || Some(e.id) == own);
+    fn for_players(mut self, own: &[i64]) -> Self {
+        self.entities.retain(|e| e.revealed || own.contains(&e.id));
         let visible: HashSet<i64> = self.entities.iter().map(|e| e.id).collect();
         self.relations.retain(|r| r.revealed && visible.contains(&r.from) && visible.contains(&r.to));
         // Folder names such as "Secret Cult" are spoilers, and alignment is GM knowledge.

@@ -51,6 +51,8 @@ Open `https://<server>:8443`, enter the setup code and scan the QR code with an 
 
 **Accounts.** The GM adds players under Settings, Player accounts, with a temporary password, and can reset passwords, switch off two-factor login for a lost phone, or delete accounts there. Players choose their own password at the first login. Everyone can change their password and use two-factor login under Settings, My account; the GM account requires it.
 
+**Link characters**, in the same list, limits a player to their own characters: they see those, their revealed relations and whoever is at the other end, and only campaigns they have a character in. A player can have several, such as a second form. Without a link they see everything you revealed. If their characters are deleted they see nothing until you link another. Links belong to the server and are not part of campaign files.
+
 | Setting | Meaning |
 |---|---|
 | `HOSTNAMES` | Names in the self-made certificate. Set before the first start. |

@@ -569,3 +569,87 @@ async fn importing_again_does_not_bring_back_folders_of_moved_entries() {
     let after = g.get("/api/campaigns/1/graph").await.json();
     assert_eq!((after["folders"].as_array().unwrap().len(), after["entities"][0]["folder"].clone()), (1, own));
 }
+
+#[tokio::test]
+async fn a_linked_player_sees_only_their_characters_and_their_ties() {
+    let (_d, s, router) = hosted();
+    let mut g = gm(&s, &router).await;
+    let own = [("x-relations", "1")];
+    let c = g.post("/api/campaigns", json!({"name": "Emberfall"})).await.json()["id"].as_i64().unwrap();
+    let elsewhere = g.post("/api/campaigns", json!({"name": "Secret Sequel"})).await.json()["id"].as_i64().unwrap();
+    let base = format!("/api/campaigns/{c}");
+    let mut id = std::collections::HashMap::new();
+    for (name, kind, revealed) in [("Mira", "player", true), ("Wolfshape", "player", false), ("Borin", "player", true), ("Voss", "npc", true), ("Smith", "npc", true), ("Lich", "enemy", false), ("Guard", "npc", true)] {
+        let r = g.post(&format!("{base}/entities"), json!({"name": name, "kind": kind, "revealed": revealed, "gm_notes": "gm only"})).await;
+        id.insert(name, r.json()["id"].as_i64().unwrap());
+    }
+    let png = include_bytes!("../../core/tests/fixtures/foundry/Data/worlds/emberfall/art/voss-token.png");
+    for name in ["Voss", "Smith"] {
+        g.upload("PUT", &format!("{base}/entities/{}/image", id[name]), png).await;
+    }
+    // Voss is tied to Mira, the guard to her other form, the smith only to Borin.
+    for (from, to, revealed) in [("Voss", "Mira", true), ("Wolfshape", "Guard", true), ("Smith", "Borin", true), ("Mira", "Lich", true), ("Mira", "Borin", false), ("Voss", "Smith", true)] {
+        let r = g.post(&format!("{base}/relations"), json!({"from": id[from], "to": id[to], "attitude": 1, "label": format!("{from}-{to}"), "revealed": revealed})).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+    }
+    // Showing a relation can also reveal its ends, so hide these again.
+    for (name, kind) in [("Lich", "enemy"), ("Wolfshape", "player")] {
+        g.send("PUT", &format!("{base}/entities/{}", id[name]), Some(json!({"name": name, "kind": kind, "revealed": false})), &own).await;
+    }
+    let mut p = player(&mut g, &router).await;
+    let names = |v: Value| { let mut n: Vec<String> = v["entities"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap().to_owned()).collect(); n.sort(); n };
+    let graph = p.get(&format!("{base}/graph")).await.json();
+    assert_eq!((names(graph.clone()), graph["own"].clone()), (["Borin", "Guard", "Mira", "Smith", "Voss"].map(String::from).to_vec(), Value::Null), "without a link: the whole party's view");
+
+    let link = format!("/api/users/{}/characters", id_of(&mut g, "Pia").await);
+    assert_eq!(p.send("PUT", &link, Some(json!({"ids": [id["Borin"]]})), &own).await.status, 403, "players cannot link themselves");
+    assert_eq!(p.get("/api/characters").await.status, 403);
+    assert_eq!(g.send("PUT", &link, Some(json!({"ids": [id["Lich"]]})), &own).await.status, 400, "not a player character");
+    let boss = format!("/api/users/{}/characters", id_of(&mut g, "Gm").await);
+    assert_eq!(g.send("PUT", &boss, Some(json!({"ids": [id["Mira"]]})), &own).await.status, 400);
+
+    assert_eq!(g.send("PUT", &link, Some(json!({"ids": [id["Mira"]]})), &own).await.status, 200);
+    let r = p.get(&format!("{base}/graph")).await;
+    assert_eq!(names(r.json()), ["Mira", "Voss"]);
+    for secret in ["Borin", "Smith", "Lich", "Guard", "Wolfshape", "gm only"] {
+        assert!(!r.text().contains(secret), "{secret} leaked");
+    }
+    assert_eq!(p.get(&format!("{base}/entities/{}/image", id["Voss"])).await.status, 200);
+    assert_eq!(p.get(&format!("{base}/entities/{}/image", id["Smith"])).await.status, 404);
+    assert!(!p.get("/api/campaigns").await.text().contains("Sequel"));
+    assert_eq!(names(p.get(&format!("/api/campaigns/{elsewhere}/graph")).await.json()), Vec::<String>::new());
+    assert_eq!(p.get("/api/state").await.json()["limited"], true);
+
+    // A second form adds its own ties, even while it is hidden from the others.
+    assert_eq!(g.send("PUT", &link, Some(json!({"ids": [id["Mira"], id["Wolfshape"]]})), &own).await.status, 200);
+    let graph = p.get(&format!("{base}/graph")).await.json();
+    assert_eq!(names(graph.clone()), ["Guard", "Mira", "Voss", "Wolfshape"]);
+    assert_eq!(graph["own"].as_array().unwrap().len(), 2);
+    let users = g.get("/api/users").await.json();
+    assert_eq!(users.as_array().unwrap().iter().find(|u| u["name"] == "Pia").unwrap()["characters"].as_array().unwrap().len(), 2);
+
+    // Losing the characters must not open up the rest.
+    for name in ["Mira", "Wolfshape"] {
+        g.send("DELETE", &format!("{base}/entities/{}", id[name]), None, &own).await;
+    }
+    assert_eq!(names(p.get(&format!("{base}/graph")).await.json()), Vec::<String>::new());
+    assert_eq!(p.get("/api/campaigns").await.json(), json!([]));
+    assert_eq!(g.send("PUT", &link, Some(json!({"ids": []})), &own).await.status, 200);
+    assert_eq!(names(p.get(&format!("{base}/graph")).await.json()), ["Borin", "Guard", "Smith", "Voss"]);
+}
+
+#[tokio::test]
+async fn a_new_account_never_inherits_characters() {
+    let (_d, s, router) = hosted();
+    let mut g = gm(&s, &router).await;
+    let own = [("x-relations", "1")];
+    let c = g.post("/api/campaigns", json!({"name": "E"})).await.json()["id"].as_i64().unwrap();
+    let mira = g.post(&format!("/api/campaigns/{c}/entities"), json!({"name": "Mira", "kind": "player"})).await.json()["id"].as_i64().unwrap();
+    player(&mut g, &router).await;
+    let old = id_of(&mut g, "Pia").await;
+    g.send("PUT", &format!("/api/users/{old}/characters"), Some(json!({"ids": [mira]})), &own).await;
+    assert_eq!(g.send("DELETE", &format!("/api/users/{old}"), None, &own).await.status, 200);
+    let mut p = player(&mut g, &router).await;
+    assert_eq!(id_of(&mut g, "Pia").await, old, "the number is used again");
+    assert!(!p.get(&format!("/api/campaigns/{c}/graph")).await.text().contains("Mira"));
+}

@@ -79,6 +79,7 @@ const SERVER_SAYS = [
   msg("choose a password different from the current one"),
   msg("choose a player character"),
   msg("choose at least one campaign"),
+  msg("choose player characters only"),
   msg("choose your own password first"),
   msg("copying {name}"),
   msg("could not open the Foundry data connection"),
@@ -145,7 +146,7 @@ const KINDS = { player: msg("Player"), npc: msg("NPC"), enemy: msg("Enemy"), ite
 const GROUPS = { player: msg("Players"), npc: msg("NPCs"), enemy: msg("Enemies"), item: msg("Items") };
 const FEELINGS = { "-3": msg("Hatred"), "-2": msg("Hostile"), "-1": msg("Distrust"), 0: msg("Neutral"), 1: msg("Friendly"), 2: msg("Trust"), 3: msg("Devotion") };
 const COLORS = { "-3": "#d3322a", "-2": "#d8603a", "-1": "#d99545", 0: "#94897a", 1: "#8fae55", 2: "#4fa564", 3: "#2ba698" };
-let me, local, campaign, graph = { categories: [], folders: [], entities: [], relations: [] }, cy, selected = null;
+let me, local, limited, campaign, graph = { categories: [], folders: [], entities: [], relations: [] }, cy, selected = null;
 /** Categories switched off with the buttons above the list. */
 const unshown = new Set(), openFolders = new Set();
 /** Set in a player view, which only ever receives what players may see. */
@@ -361,12 +362,29 @@ async function playersDialog() {
   const button = (text, className, onclick) => h("button", { type: "button", className, onclick }, text);
   const row = (u) => h("div", { className: "account" },
     h("div", { className: "row" }, h("b", {}, u.name), u.two_factor && h("span", { className: "badge gold" }, tr("Two-factor on")), u.must_change && h("span", { className: "badge" }, tr("Temporary password"))),
-    h("div", { className: "row" }, button(tr("Reset password"), "quiet", () => resetPasswordDialog(u)),
+    h("p", { className: "soft" }, !u.characters ? tr("Sees everything you have revealed") : u.characters.length ? tr("Sees: {names}", { names: u.characters.map((c) => c.name).join(", ") }) : tr("Sees nothing: the linked characters are gone")),
+    h("div", { className: "row" }, button(tr("Link characters"), "quiet", act(() => linkDialog(u))), button(tr("Reset password"), "quiet", () => resetPasswordDialog(u)),
       u.two_factor && button(tr("Switch off two-factor login"), "quiet", () => resetTwoFactorDialog(u)),
       button(tr("Delete…"), "danger", () => removePlayerDialog(u))));
   dialog(tr("Player accounts"), [h("p", { className: "soft" }, tr("Players log in with their own name and password and see only what you reveal.")),
     players.length ? players.map(row) : h("p", {}, tr("No players yet.")),
     h("div", { className: "row" }, button(tr("Add player"), "green", addPlayerDialog))], null, null, true);
+}
+
+/** Limits a player to their own characters. One player can have several, such as a second form. */
+async function linkDialog(u) {
+  const all = await api("GET", "/characters"), linked = new Set(u.characters?.map((c) => c.id));
+  const boxes = all.map((c) => ({ c, box: h("input", { type: "checkbox", checked: linked.has(c.id) }) }));
+  const groups = [...new Set(all.map((c) => c.campaign))].map((id) => {
+    const own = boxes.filter((b) => b.c.campaign === id);
+    return h("details", { open: true }, h("summary", {}, own[0].c.campaign_name), own.map(({ c, box }) => h("label", { className: "leaf" }, box, h("span", { className: "grow" }, c.name))));
+  });
+  dialog(tr("Link characters to {name}", { name: u.name }), !all.length ? h("p", {}, tr("There are no player characters yet. Add an asset of the type Player first.")) :
+    [h("p", { className: "soft" }, tr("Tick every character this player plays, second forms too. They then see only these and their revealed relations. With none ticked, they see everything you have revealed.")),
+      h("div", { className: "pick short" }, groups)], all.length ? tr("Save") : null, async () => {
+    await api("PUT", `/users/${u.id}/characters`, { ids: boxes.filter((b) => b.box.checked).map((b) => b.c.id) });
+    return backTo(playersDialog, tr("The linked characters are saved."));
+  });
 }
 
 const temporaryPassword = () => newPassword(tr("Temporary password, at least 12 characters"));
@@ -546,15 +564,14 @@ function mapStyle() {
 }
 
 /** One character in the middle, everyone they are tied to around them. */
-function ringPlaces(entities, centre) {
-  const others = entities.filter((e) => e.id !== centre);
-  const radius = Math.max(290, others.length * 26);
-  return new Map([[centre, { x: 0, y: 0 }], ...others.map((e, i) => {
+function ringPlaces(entities, centres) {
+  const others = entities.filter((e) => !centres.includes(e.id));
+  const radius = Math.max(290, others.length * 26), half = ((centres.length - 1) * 260) / 2;
+  return new Map([...centres.map((id, i) => [id, { x: i * 260 - half, y: 0 }]), ...others.map((e, i) => {
     const angle = (i / others.length) * 2 * Math.PI - Math.PI / 6;
-    return [e.id, { x: radius * 1.25 * Math.cos(angle), y: radius * Math.sin(angle) }];
+    return [e.id, { x: (radius * 1.25 + half) * Math.cos(angle), y: radius * Math.sin(angle) }];
   })]);
 }
-
 /** Entries without a saved place are set out in one block per folder. */
 function startingPlaces(entities) {
   const groups = new Map();
@@ -580,8 +597,12 @@ function startingPlaces(entities) {
   return places;
 }
 
+/** The characters this view belongs to, if it is not the whole party's. */
+const ownCharacters = () => (shared ? [shared.character].filter(Boolean) : graph.own || []).filter((id) => entity(id));
+
 function drawMap(refit) {
-  let places = shared?.character ? ringPlaces(graph.entities, shared.character) : startingPlaces(graph.entities);
+  const centres = ownCharacters();
+  let places = centres.length ? ringPlaces(graph.entities, centres) : startingPlaces(graph.entities);
   if (!me.gm) places = ownPlaces(places);
   const elements = [
     ...graph.entities.map((e) => ({ group: "nodes", data: { id: "e" + e.id, name: e.name, revealed: e.revealed, ...(category(e) ? { kind: "own", tint: category(e).color } : { kind: e.kind }), ...(e.image ? { image: imageUrl(e) } : {}) },
@@ -660,11 +681,11 @@ function applyFilter() {
   $("#reset").hidden = me.gm || !Object.keys(mine.places).length;
   const empty = $("#empty");
   empty.hidden = mapped.length > 0;
-  empty.textContent = !campaign ? (me.gm ? tr("Create a campaign to begin.") : tr("Your GM has not started a campaign yet."))
+  empty.textContent = !campaign ? (me.gm ? tr("Create a campaign to begin.") : limited ? tr("You have no character here. Ask your GM to link one to you.") : tr("Your GM has not started a campaign yet."))
     : active.length ? tr("You have hidden everything here.")
     : list.length ? tr("All of these are in folders you switched off.")
     : graph.entities.length ? tr("Nothing matches your search and filters.")
-    : me.gm ? tr("This map is blank. Add an asset or import a Foundry world.") : tr("Your GM has not revealed anything yet.");
+    : me.gm ? tr("This map is blank. Add an asset or import a Foundry world.") : graph.own ? tr("You have no character here. Ask your GM to link one to you.") : tr("Your GM has not revealed anything yet.");
 }
 
 /** Entries picked in the sidebar with Ctrl or Shift, to drag or delete together. */
@@ -1414,7 +1435,7 @@ function setTheme(name) {
 
 async function start() {
   const state = await api("GET", "/state");
-  ({ user: me, local } = state);
+  ({ user: me, local, limited } = state);
   if (state.needs_setup) return setupGate();
   if (!me) return loginGate();
   if (me.must_change) return ownPasswordGate();
@@ -1481,9 +1502,13 @@ $("#arrange").onclick = act(async () => {
 });
 // Players see new reveals without reloading.
 setInterval(async () => {
-  if (!me || me.gm || !campaign || $("#dialog").open || document.hidden || holding) return;
+  if (!me || me.gm || $("#dialog").open || document.hidden || holding || !$("#gate").hidden) return;
+  if (!campaign) return start().catch(() => {});
   const next = await api("GET", graphPath()).catch(() => null);
-  if (next && !holding && JSON.stringify(next) !== last) load(!!shared?.character && !Object.keys(mine.places).length);
+  if (!next || holding || JSON.stringify(next) === last) return;
+  // The GM linked or unlinked a character, so the list of campaigns can differ too.
+  if (JSON.stringify(next.own) !== JSON.stringify(graph.own)) return start().catch(() => {});
+  load(ownCharacters().length > 0 && !Object.keys(mine.places).length);
 }, shared ? 2000 : 8000);
 // Another window, such as a player view, follows the chosen language.
 addEventListener("storage", (ev) => { if (ev.key === "language") location.reload(); });
