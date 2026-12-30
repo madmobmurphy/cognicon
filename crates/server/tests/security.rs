@@ -45,6 +45,7 @@ impl Client {
 }
 
 const PW: &str = "correct horse battery";
+const TEMPORARY: &str = "from the gm 1234";
 
 fn hosted() -> (tempfile::TempDir, App, Router) {
     let dir = tempfile::tempdir().unwrap();
@@ -70,10 +71,145 @@ async fn gm_with_code(state: &App, router: &Router) -> (Client, String) {
 }
 
 async fn player(gm: &mut Client, router: &Router) -> Client {
-    assert_eq!(gm.post("/api/users", json!({"name": "Pia", "password": PW})).await.status, 200);
+    assert_eq!(gm.post("/api/users", json!({"name": "Pia", "password": TEMPORARY})).await.status, 200);
     let mut p = Client::new(router);
-    assert_eq!(p.post("/api/login", json!({"name": "Pia", "password": PW})).await.status, 200);
+    assert_eq!(p.post("/api/login", json!({"name": "Pia", "password": TEMPORARY})).await.status, 200);
+    assert_eq!(p.post("/api/password", json!({"password": PW})).await.status, 200);
     p
+}
+
+async fn id_of(gm: &mut Client, name: &str) -> i64 {
+    gm.get("/api/users").await.json().as_array().unwrap().iter().find(|u| u["name"] == name).unwrap()["id"].as_i64().unwrap()
+}
+
+async fn log_in(router: &Router, name: &str, password: &str) -> (Client, u16) {
+    let mut c = Client::new(router);
+    let status = c.post("/api/login", json!({"name": name, "password": password})).await.status.as_u16();
+    (c, status)
+}
+
+#[tokio::test]
+async fn a_password_from_the_gm_must_be_replaced_first() {
+    let (_d, s, router) = hosted();
+    let mut g = gm(&s, &router).await;
+    g.post("/api/users", json!({"name": "Pia", "password": TEMPORARY})).await;
+    let (mut p, status) = log_in(&router, "Pia", TEMPORARY).await;
+    assert_eq!(status, 200);
+    assert_eq!(p.get("/api/state").await.json()["user"]["must_change"], true);
+    assert_eq!(p.get("/api/campaigns").await.status, 403);
+    assert_eq!(p.post("/api/2fa/enroll", json!({})).await.status, 403);
+    assert_eq!(p.post("/api/password", json!({"password": TEMPORARY})).await.status, 400, "the same password again");
+    assert_eq!(p.post("/api/password", json!({"password": "short"})).await.status, 400);
+    assert_eq!(p.post("/api/password", json!({"password": PW})).await.status, 200);
+    assert_eq!(p.get("/api/campaigns").await.status, 200);
+    assert_eq!(log_in(&router, "Pia", TEMPORARY).await.1, 401);
+    assert_eq!(log_in(&router, "Pia", PW).await.1, 200);
+}
+
+#[tokio::test]
+async fn changing_a_password_needs_the_current_one_and_ends_other_sessions() {
+    let (_d, s, router) = hosted();
+    let mut g = gm(&s, &router).await;
+    let mut p = player(&mut g, &router).await;
+    let (mut other, _) = log_in(&router, "Pia", PW).await;
+    let new = "another good password";
+    assert_eq!(p.post("/api/password", json!({"password": new})).await.status, 400);
+    assert_eq!(p.post("/api/password", json!({"current": "wrong", "password": new})).await.status, 400);
+    assert_eq!(other.get("/api/campaigns").await.status, 200);
+    assert_eq!(p.post("/api/password", json!({"current": PW, "password": new})).await.status, 200);
+    assert_eq!((p.get("/api/campaigns").await.status.as_u16(), other.get("/api/campaigns").await.status.as_u16()), (200, 401));
+    assert_eq!(log_in(&router, "Pia", new).await.1, 200);
+    // Guessing the current password is limited like the login.
+    for _ in 0..8 {
+        p.post("/api/password", json!({"current": "wrong", "password": PW})).await;
+    }
+    assert_eq!(p.post("/api/password", json!({"current": new, "password": PW})).await.status, 429);
+    assert_eq!(Client::new(&router).post("/api/password", json!({"password": PW})).await.status, 401);
+}
+
+#[tokio::test]
+async fn the_gm_resets_player_passwords() {
+    let (_d, s, router) = hosted();
+    let mut g = gm(&s, &router).await;
+    let mut p = player(&mut g, &router).await;
+    let own = [("x-relations", "1")];
+    let (pia, boss) = (format!("/api/users/{}/password", id_of(&mut g, "Pia").await), format!("/api/users/{}/password", id_of(&mut g, "Gm").await));
+    let body = || Some(json!({"password": "a new temporary one"}));
+    assert_eq!(p.send("PUT", &pia, body(), &own).await.status, 403, "players cannot reset");
+    assert_eq!(g.send("PUT", &boss, body(), &own).await.status, 400, "not the GM account");
+    assert_eq!(g.send("PUT", &pia, Some(json!({"password": "short"})), &own).await.status, 400);
+    assert_eq!(g.send("PUT", &pia, body(), &own).await.status, 200);
+    assert_eq!(p.get("/api/campaigns").await.status, 401, "logged out");
+    assert_eq!(log_in(&router, "Pia", PW).await.1, 401);
+    let (mut p, status) = log_in(&router, "Pia", "a new temporary one").await;
+    assert_eq!((status, p.get("/api/campaigns").await.status.as_u16()), (200, 403));
+}
+
+#[tokio::test]
+async fn players_can_use_two_factor_login_and_the_gm_can_remove_it() {
+    let (_d, s, router) = hosted();
+    let mut g = gm(&s, &router).await;
+    let mut p = player(&mut g, &router).await;
+    let own = [("x-relations", "1")];
+    let switch_on = async |p: &mut Client| {
+        let secret = p.post("/api/2fa/enroll", json!({})).await.json()["secret"].as_str().unwrap().to_owned();
+        assert_eq!(p.post("/api/2fa/confirm", json!({"code": "000"})).await.status, 400);
+        p.post("/api/2fa/confirm", json!({"code": auth::code_now(&secret).unwrap()})).await.status.as_u16()
+    };
+    assert_eq!(switch_on(&mut p).await, 200);
+    let mut c = Client::new(&router);
+    let r = c.post("/api/login", json!({"name": "Pia", "password": PW})).await;
+    assert_eq!((r.status.as_u16(), r.json()["need_code"].clone()), (401, json!(true)));
+    assert_eq!(p.post("/api/2fa/disable", json!({"password": "wrong"})).await.status, 400);
+    assert_eq!(p.post("/api/2fa/disable", json!({"password": PW})).await.status, 200);
+    assert_eq!(log_in(&router, "Pia", PW).await.1, 200);
+    assert_eq!(g.post("/api/2fa/disable", json!({"password": PW})).await.status, 403, "the GM must keep it");
+    // A lost phone: the GM switches it off.
+    let path = format!("/api/users/{}/2fa", id_of(&mut g, "Pia").await);
+    let boss = format!("/api/users/{}/2fa", id_of(&mut g, "Gm").await);
+    p.post("/api/2fa/enroll", json!({})).await;
+    assert_eq!(p.send("DELETE", &path, None, &own).await.status, 403);
+    assert_eq!(g.send("DELETE", &boss, None, &own).await.status, 400);
+    assert_eq!(g.send("DELETE", &path, None, &own).await.status, 200);
+    assert_eq!(p.post("/api/2fa/confirm", json!({"code": "123456"})).await.status, 400);
+}
+
+#[tokio::test]
+async fn passwords_are_only_stored_as_argon2id_hashes() {
+    let (d, s, router) = hosted();
+    let mut g = gm(&s, &router).await;
+    player(&mut g, &router).await;
+    let mut files = 0;
+    for f in std::fs::read_dir(d.path()).unwrap().map(|f| f.unwrap().path()).filter(|f| f.is_file()) {
+        let bytes = std::fs::read(&f).unwrap();
+        for secret in [PW, TEMPORARY] {
+            assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()), "{} holds a password", f.display());
+        }
+        files += 1;
+    }
+    assert!(files >= 2);
+    let db = rusqlite::Connection::open(d.path().join("accounts.sqlite")).unwrap();
+    let hashes: Vec<String> = db.prepare("SELECT hash FROM users").unwrap().query_map([], |r| r.get(0)).unwrap().map(|h| h.unwrap()).collect();
+    assert_eq!(hashes.len(), 2);
+    assert!(hashes.iter().all(|h| h.starts_with("$argon2id$v=19$m=65536,t=3,p=1$")) && hashes[0] != hashes[1]);
+}
+
+#[tokio::test]
+async fn accounts_from_0_8_keep_working() {
+    let d = tempfile::tempdir().unwrap();
+    let hosted = || App::open(d.path(), Mode::Hosted { foundry: None, foundry_url: None }).unwrap();
+    {
+        let s = hosted();
+        let mut g = gm(&s, &app(s.clone())).await;
+        player(&mut g, &app(s.clone())).await;
+    }
+    let old = rusqlite::Connection::open(d.path().join("accounts.sqlite")).unwrap();
+    old.execute_batch("ALTER TABLE users DROP COLUMN must_change").unwrap();
+    drop(old);
+    let s = hosted();
+    assert!(s.setup_code().is_none());
+    let (mut p, status) = log_in(&app(s.clone()), "Pia", PW).await;
+    assert_eq!((status, p.get("/api/campaigns").await.status.as_u16()), (200, 200));
 }
 
 #[tokio::test]

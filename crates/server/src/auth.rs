@@ -26,6 +26,8 @@ pub struct User {
     pub name: String,
     pub gm: bool,
     pub two_factor: bool,
+    /// The GM set this password, so the player must choose their own first.
+    pub must_change: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -89,12 +91,15 @@ pub fn code_now(secret: &str) -> Result<String> {
     Ok(totp(secret, "user")?.generate_current().to_string())
 }
 
+fn check_password(password: &str) -> Result<()> {
+    ensure!((12..=200).contains(&password.chars().count()), "the password must be at least 12 characters");
+    Ok(())
+}
+
 fn check_account(name: &str, password: &str) -> Result<()> {
     let n = name.chars().count();
     ensure!((1..=40).contains(&n) && !name.contains(':'), "the name must be 1 to 40 characters, without a colon");
-    let p = password.chars().count();
-    ensure!((12..=200).contains(&p), "the password must be at least 12 characters");
-    Ok(())
+    check_password(password)
 }
 
 impl Auth {
@@ -107,6 +112,11 @@ impl Auth {
              CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,
                user INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires INTEGER NOT NULL);",
         )?;
+        // Added in 0.9. Existing accounts keep working with the password they have.
+        let current: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('users') WHERE name='must_change')", [], |r| r.get(0))?;
+        if !current {
+            db.execute_batch("ALTER TABLE users ADD COLUMN must_change INTEGER NOT NULL DEFAULT 0")?;
+        }
         Ok(Self {
             db: Mutex::new(db),
             failures: Mutex::default(),
@@ -126,15 +136,13 @@ impl Auth {
     pub async fn create_user(&self, name: &str, password: &str, gm: bool) -> Result<i64> {
         let name = name.trim();
         check_account(name, password)?;
-        let _permit = self.hashing.acquire().await?;
-        let password = password.to_owned();
-        let hash = tokio::task::spawn_blocking(move || hash(&password)).await??;
+        let hash = self.hash(password).await?;
         let db = self.db();
         // The first account and only the first is created by setup.
         let sql = if gm {
             "INSERT INTO users(name,hash,gm) SELECT ?1,?2,1 WHERE NOT EXISTS(SELECT 1 FROM users)"
         } else {
-            "INSERT INTO users(name,hash,gm) VALUES(?1,?2,0)"
+            "INSERT INTO users(name,hash,gm,must_change) VALUES(?1,?2,0,1)"
         };
         let added = db.execute(sql, params![name, hash]).map_err(|_| anyhow!("that name is already taken"))?;
         ensure!(added == 1, "setup is already done");
@@ -143,13 +151,64 @@ impl Auth {
 
     pub fn users(&self) -> Result<Vec<User>> {
         let db = self.db();
-        let mut q = db.prepare("SELECT id,name,gm,totp IS NOT NULL FROM users ORDER BY name")?;
-        let rows = q.query_map([], |r| Ok(User { id: r.get(0)?, name: r.get(1)?, gm: r.get(2)?, two_factor: r.get(3)? }))?;
+        let mut q = db.prepare("SELECT id,name,gm,totp IS NOT NULL,must_change FROM users ORDER BY name")?;
+        let rows = q.query_map([], |r| Ok(User { id: r.get(0)?, name: r.get(1)?, gm: r.get(2)?, two_factor: r.get(3)?, must_change: r.get(4)? }))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn delete_player(&self, id: i64) -> Result<()> {
         ensure!(self.db().execute("DELETE FROM users WHERE id=?1 AND gm=0", [id])? == 1, "player not found");
+        Ok(())
+    }
+
+    async fn hash(&self, password: &str) -> Result<String> {
+        let _permit = self.hashing.acquire().await?;
+        let password = password.to_owned();
+        tokio::task::spawn_blocking(move || hash(&password)).await?
+    }
+
+    async fn verify(&self, password: &str, stored: String) -> Result<bool> {
+        if password.len() > 1000 {
+            return Ok(false);
+        }
+        let _permit = self.hashing.acquire().await?;
+        let password = password.to_owned();
+        Ok(tokio::task::spawn_blocking(move || verify(&password, &stored)).await?)
+    }
+
+    pub async fn password_is(&self, user: i64, password: &str) -> Result<bool> {
+        let stored = self.db().query_row("SELECT hash FROM users WHERE id=?1", [user], |r| r.get(0))?;
+        self.verify(password, stored).await
+    }
+
+    /// Sets a password for a player and logs them out everywhere.
+    pub async fn reset_password(&self, id: i64, password: &str) -> Result<()> {
+        check_password(password)?;
+        let hash = self.hash(password).await?;
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let found = tx.execute("UPDATE users SET hash=?2,must_change=1 WHERE id=?1 AND gm=0", params![id, hash])?;
+        ensure!(found == 1, "player not found");
+        tx.execute("DELETE FROM sessions WHERE user=?1", [id])?;
+        Ok(tx.commit()?)
+    }
+
+    /// Sets someone's own password. Only the session that asked for it stays logged in.
+    pub async fn change_password(&self, user: i64, password: &str, session: &str) -> Result<()> {
+        check_password(password)?;
+        ensure!(!self.password_is(user, password).await?, "choose a password different from the current one");
+        let hash = self.hash(password).await?;
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute("UPDATE users SET hash=?2,must_change=0 WHERE id=?1", params![user, hash])?;
+        tx.execute("DELETE FROM sessions WHERE user=?1 AND token<>?2", params![user, digest(session)])?;
+        Ok(tx.commit()?)
+    }
+
+    /// For players only: the GM account always needs a second factor.
+    pub fn switch_off_two_factor(&self, id: i64) -> Result<()> {
+        let found = self.db().execute("UPDATE users SET totp=NULL,pending_totp=NULL WHERE id=?1 AND gm=0", [id])?;
+        ensure!(found == 1, "player not found");
         Ok(())
     }
 
@@ -190,11 +249,7 @@ impl Auth {
             .optional()?;
         // Unknown names cost the same time as known ones.
         let stored = row.as_ref().map_or(self.dummy_hash.clone(), |r| r.2.clone());
-        let correct = {
-            let _permit = self.hashing.acquire().await?;
-            let password = password.to_owned();
-            tokio::task::spawn_blocking(move || verify(&password, &stored)).await?
-        };
+        let correct = self.verify(password, stored).await?;
         let Some((id, name, _, secret)) = row.filter(|_| correct) else {
             self.fail(ip, name);
             return Ok(Login::Denied);
@@ -227,10 +282,10 @@ impl Auth {
         Ok(self
             .db()
             .query_row(
-                "SELECT u.id,u.name,u.gm,u.totp IS NOT NULL FROM sessions s JOIN users u ON u.id=s.user
+                "SELECT u.id,u.name,u.gm,u.totp IS NOT NULL,u.must_change FROM sessions s JOIN users u ON u.id=s.user
                  WHERE s.token=?1 AND s.expires>?2",
                 params![digest(token), now()],
-                |r| Ok(User { id: r.get(0)?, name: r.get(1)?, gm: r.get(2)?, two_factor: r.get(3)? }),
+                |r| Ok(User { id: r.get(0)?, name: r.get(1)?, gm: r.get(2)?, two_factor: r.get(3)?, must_change: r.get(4)? }),
             )
             .optional()?)
     }

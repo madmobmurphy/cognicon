@@ -125,20 +125,33 @@ fn current_user(app: &App, headers: &HeaderMap) -> Result<Option<User>> {
     match &app.mode {
         Mode::Local { token } => Ok(cookie(headers, LOCAL_COOKIE)
             .filter(|c| bool::from(c.as_bytes().ct_eq(token.as_bytes())))
-            .map(|_| User { id: 0, name: "GM".into(), gm: true, two_factor: true })),
+            .map(|_| User { id: 0, name: "GM".into(), gm: true, two_factor: true, must_change: false })),
         Mode::Hosted { .. } => cookie(headers, COOKIE).map_or(Ok(None), |t| app.auth.session(&t)),
     }
 }
 
-/// Any signed-in account.
+/// Any signed-in account, even one that still has to choose its own password.
+struct SignedIn(User);
+/// A signed-in account that may use the app.
 struct Member(User);
 /// A GM with two-factor login switched on.
 struct Gm;
 
+impl FromRequestParts<App> for SignedIn {
+    type Rejection = Failure;
+    async fn from_request_parts(parts: &mut Parts, app: &App) -> Result<Self, Failure> {
+        current_user(app, &parts.headers)?.map(SignedIn).ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "please log in"))
+    }
+}
+
 impl FromRequestParts<App> for Member {
     type Rejection = Failure;
     async fn from_request_parts(parts: &mut Parts, app: &App) -> Result<Self, Failure> {
-        current_user(app, &parts.headers)?.map(Member).ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "please log in"))
+        let SignedIn(user) = SignedIn::from_request_parts(parts, app).await?;
+        if user.must_change {
+            return Err(fail(StatusCode::FORBIDDEN, "choose your own password first"));
+        }
+        Ok(Member(user))
     }
 }
 
@@ -203,6 +216,10 @@ struct Setup { code: String, name: String, password: String }
 struct Credentials { name: String, password: String, code: Option<String> }
 #[derive(Deserialize)]
 struct Code { code: String }
+#[derive(Deserialize)]
+struct Password { password: String }
+#[derive(Deserialize)]
+struct NewPassword { current: Option<String>, password: String }
 #[derive(Deserialize)]
 struct Name { name: String }
 #[derive(Deserialize)]
@@ -294,6 +311,49 @@ async fn confirm(State(app): State<App>, ConnectInfo(from): ConnectInfo<SocketAd
         app.auth.fail(from.ip(), &user.name);
         return Err(fail(StatusCode::BAD_REQUEST, "that code is not valid"));
     }
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Asks for the password again, so a forgotten open browser is not enough to change an account.
+async fn check_again(app: &App, from: SocketAddr, user: &User, password: &str) -> Result<(), Failure> {
+    if app.auth.throttled(from.ip()) {
+        return Err(fail(StatusCode::TOO_MANY_REQUESTS, "too many attempts, try again in 15 minutes"));
+    }
+    if !app.auth.password_is(user.id, password).await? {
+        app.auth.fail(from.ip(), &user.name);
+        return Err(fail(StatusCode::BAD_REQUEST, "the current password is wrong"));
+    }
+    Ok(())
+}
+
+async fn change_password(State(app): State<App>, ConnectInfo(from): ConnectInfo<SocketAddr>, SignedIn(user): SignedIn, headers: HeaderMap, Json(b): Json<NewPassword>) -> Reply {
+    let Some(session) = cookie(&headers, COOKIE).filter(|_| matches!(app.mode, Mode::Hosted { .. })) else {
+        return Err(fail(StatusCode::NOT_FOUND, "not found"));
+    };
+    // With a temporary password they have only just logged in with it.
+    if !user.must_change {
+        check_again(&app, from, &user, b.current.as_deref().unwrap_or("")).await?;
+    }
+    app.auth.change_password(user.id, &b.password, &session).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn two_factor_off(State(app): State<App>, ConnectInfo(from): ConnectInfo<SocketAddr>, Member(user): Member, Json(b): Json<Password>) -> Reply {
+    if user.gm {
+        return Err(fail(StatusCode::FORBIDDEN, "the GM account needs two-factor login"));
+    }
+    check_again(&app, from, &user, &b.password).await?;
+    app.auth.switch_off_two_factor(user.id)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn reset_password(State(app): State<App>, _: Gm, UrlPath(id): UrlPath<i64>, Json(b): Json<Password>) -> Reply {
+    app.auth.reset_password(id, &b.password).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn reset_two_factor(State(app): State<App>, _: Gm, UrlPath(id): UrlPath<i64>) -> Reply {
+    app.auth.switch_off_two_factor(id)?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -696,6 +756,10 @@ pub fn app(state: App) -> Router {
         .route("/api/2fa/confirm", post(confirm))
         .route("/api/users", get(users).post(add_user))
         .route("/api/users/{id}", delete(remove_user))
+        .route("/api/users/{id}/password", put(reset_password))
+        .route("/api/users/{id}/2fa", delete(reset_two_factor))
+        .route("/api/password", post(change_password))
+        .route("/api/2fa/disable", post(two_factor_off))
         .route("/api/campaigns", get(campaigns).post(add_campaign))
         .route("/api/campaigns/{c}/graph", get(graph))
         .route("/api/campaigns/export", get(export_chosen))

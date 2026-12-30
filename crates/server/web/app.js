@@ -76,8 +76,10 @@ const SERVER_SAYS = [
   msg("automated access is not allowed"),
   msg("campaign files can be up to 4 GB"),
   msg("category names can have up to 40 characters"),
+  msg("choose a password different from the current one"),
   msg("choose a player character"),
   msg("choose at least one campaign"),
+  msg("choose your own password first"),
   msg("copying {name}"),
   msg("could not open the Foundry data connection"),
   msg("could not reach the Foundry server"),
@@ -110,7 +112,9 @@ const SERVER_SAYS = [
   msg("that name is too long"),
   msg("that place no longer exists"),
   msg("that setup code is not valid"),
+  msg("the GM account needs two-factor login"),
   msg("the address must start with http:// or https://"),
+  msg("the current password is wrong"),
   msg("the folder tree is broken"),
   msg("the name must be 1 to 40 characters, without a colon"),
   msg("the password must be at least 12 characters"),
@@ -154,7 +158,7 @@ function h(tag, props = {}, ...kids) {
   for (const [k, v] of Object.entries(props)) {
     if (k in el && k !== "list") el[k] = v; else el.setAttribute(k, v);
   }
-  el.append(...kids.flat().filter((x) => x !== null && x !== undefined && x !== false));
+  el.append(...kids.flat(Infinity).filter((x) => x !== null && x !== undefined && x !== false));
   return el;
 }
 
@@ -194,9 +198,17 @@ function check(label, checked) {
 function incomplete(form, error) {
   const missing = form.querySelector(":invalid");
   if (!missing) return false;
-  error.textContent = missing.validity.valueMissing ? tr("Fill in the marked field.") : serverText("the password must be at least 12 characters");
+  error.textContent = missing.validity.valueMissing ? tr("Fill in the marked field.") : missing.validity.customError ? tr("The two passwords are not the same.") : serverText("the password must be at least 12 characters");
   missing.focus();
   return true;
+}
+
+/** Asks for a new password twice, so a typo cannot lock anyone out. */
+function newPassword(label) {
+  const make = () => h("input", { type: "password", required: true, minLength: 12, autocomplete: "new-password" });
+  const first = make(), again = make();
+  first.oninput = again.oninput = () => again.setCustomValidity(first.value === again.value ? "" : "different");
+  return { input: first, fields: [field(label, first), field(tr("Repeat password"), again)] };
 }
 
 /** `submit` may return KEEP_OPEN after moving on to another dialog. */
@@ -279,19 +291,115 @@ function loginGate() {
 function setupGate() {
   const code = h("input", { required: true, autocomplete: "off" });
   const name = h("input", { required: true, autocomplete: "username" });
-  const password = h("input", { type: "password", required: true, minLength: 12, autocomplete: "new-password" });
+  const { input: password, fields } = newPassword(tr("Password, at least 12 characters"));
   gate(tr("Create the GM account"), [h("p", { className: "soft" }, tr("The setup code is in the server log.")),
-    field(tr("Setup code"), code), field(tr("Your name"), name), field(tr("Password, at least 12 characters"), password)], tr("Create account"),
+    field(tr("Setup code"), code), field(tr("Your name"), name), fields], tr("Create account"),
     async () => { await api("POST", "/setup", { code: code.value, name: name.value, password: password.value }); start(); });
 }
 
-async function twoFactorGate() {
+function ownPasswordGate() {
+  const { input, fields } = newPassword(tr("New password, at least 12 characters"));
+  gate(tr("Choose your own password"), [h("p", { className: "soft" }, tr("Your GM gave you a temporary password. Choose one that only you know.")), fields], tr("Save"),
+    async () => { await api("POST", "/password", { password: input.value }); start(); });
+}
+
+/** What to show for switching on two-factor login, and how to finish it. */
+async function twoFactorSteps() {
   const { secret, qr } = await api("POST", "/2fa/enroll", {});
   const code = h("input", { inputMode: "numeric", required: true, autocomplete: "one-time-code" });
-  gate(tr("Protect the GM account"), [h("p", {}, tr("Scan this with an authenticator app, then enter the code it shows.")),
+  return { confirm: () => api("POST", "/2fa/confirm", { code: code.value }), content: [h("p", {}, tr("Scan this with an authenticator app, then enter the code it shows.")),
     h("img", { className: "qr", src: "data:image/png;base64," + qr, alt: tr("QR code for your authenticator app") }),
-    h("p", { className: "soft" }, trNodes("Or type this key: {key}", { key: h("code", {}, secret) })), field(tr("Code"), code)], tr("Switch on two-factor login"),
-    async () => { await api("POST", "/2fa/confirm", { code: code.value }); start(); });
+    h("p", { className: "soft" }, trNodes("Or type this key: {key}", { key: h("code", {}, secret) })), field(tr("Code"), code)] };
+}
+
+async function twoFactorGate() {
+  const { content, confirm } = await twoFactorSteps();
+  gate(tr("Protect the GM account"), content, tr("Switch on two-factor login"), async () => { await confirm(); start(); });
+}
+
+/* ---------- accounts ---------- */
+/** Back to a list or to Settings after a smaller window, with a message. */
+async function backTo(open, text) { await open(); toast(text); return KEEP_OPEN; }
+
+function accountSection() {
+  const button = (text, open) => h("button", { type: "button", className: "quiet", onclick: act(open) }, text);
+  return h("section", {}, h("h3", {}, tr("My account")), h("p", {}, h("b", {}, me.name)),
+    h("p", { className: "soft" }, me.two_factor ? tr("Two-factor login is on.") : tr("Two-factor login asks for a code from your phone as well as your password.")),
+    h("div", { className: "row" }, button(tr("Change password"), changePasswordDialog),
+      !me.two_factor ? button(tr("Switch on two-factor login"), twoFactorDialog) : !me.gm && button(tr("Switch off two-factor login"), twoFactorOffDialog)));
+}
+
+function changePasswordDialog() {
+  const current = h("input", { type: "password", required: true, autocomplete: "current-password" });
+  const { input, fields } = newPassword(tr("New password, at least 12 characters"));
+  dialog(tr("Change password"), [field(tr("Current password"), current), fields], tr("Save"), async () => {
+    await api("POST", "/password", { current: current.value, password: input.value });
+    return backTo(settingsDialog, tr("Your password was changed. Other devices are logged out."));
+  });
+}
+
+async function twoFactorDialog() {
+  const { content, confirm } = await twoFactorSteps();
+  dialog(tr("Switch on two-factor login"), content, tr("Switch on"), async () => {
+    await confirm();
+    me.two_factor = true;
+    return backTo(settingsDialog, tr("Two-factor login is on."));
+  });
+}
+
+function twoFactorOffDialog() {
+  const password = h("input", { type: "password", required: true, autocomplete: "current-password" });
+  dialog(tr("Switch off two-factor login"), field(tr("Current password"), password), tr("Switch off"), async () => {
+    await api("POST", "/2fa/disable", { password: password.value });
+    me.two_factor = false;
+    return backTo(settingsDialog, tr("Two-factor login is off."));
+  });
+}
+
+async function playersDialog() {
+  const players = (await api("GET", "/users")).filter((u) => !u.gm);
+  const button = (text, className, onclick) => h("button", { type: "button", className, onclick }, text);
+  const row = (u) => h("div", { className: "account" },
+    h("div", { className: "row" }, h("b", {}, u.name), u.two_factor && h("span", { className: "badge gold" }, tr("Two-factor on")), u.must_change && h("span", { className: "badge" }, tr("Temporary password"))),
+    h("div", { className: "row" }, button(tr("Reset password"), "quiet", () => resetPasswordDialog(u)),
+      u.two_factor && button(tr("Switch off two-factor login"), "quiet", () => resetTwoFactorDialog(u)),
+      button(tr("Delete…"), "danger", () => removePlayerDialog(u))));
+  dialog(tr("Player accounts"), [h("p", { className: "soft" }, tr("Players log in with their own name and password and see only what you reveal.")),
+    players.length ? players.map(row) : h("p", {}, tr("No players yet.")),
+    h("div", { className: "row" }, button(tr("Add player"), "green", addPlayerDialog))], null, null, true);
+}
+
+const temporaryPassword = () => newPassword(tr("Temporary password, at least 12 characters"));
+
+function addPlayerDialog() {
+  const name = h("input", { required: true, maxLength: 40, autocomplete: "off" });
+  const { input, fields } = temporaryPassword();
+  dialog(tr("Add player"), [field(tr("Name"), name), fields, h("p", { className: "soft" }, tr("Players choose their own password when they first log in with this one."))], tr("Add player"), async () => {
+    await api("POST", "/users", { name: name.value, password: input.value });
+    return backTo(playersDialog, tr("{name} can now log in.", { name: name.value }));
+  });
+}
+
+function resetPasswordDialog(u) {
+  const { input, fields } = temporaryPassword();
+  dialog(tr("New password for {name}", { name: u.name }), [fields, h("p", { className: "soft" }, tr("This logs the player out everywhere. They choose their own password at the next login."))], tr("Reset password"), async () => {
+    await api("PUT", `/users/${u.id}/password`, { password: input.value });
+    return backTo(playersDialog, tr("The new password is set."));
+  });
+}
+
+function resetTwoFactorDialog(u) {
+  dialog(tr("Switch off two-factor login for {name}?", { name: u.name }), h("p", {}, tr("Do this when a player has lost their phone. They can switch it on again in Settings.")), tr("Switch off"), async () => {
+    await api("DELETE", `/users/${u.id}/2fa`);
+    return backTo(playersDialog, tr("Two-factor login is off."));
+  });
+}
+
+function removePlayerDialog(u) {
+  dialog(tr("Delete {name}?", { name: u.name }), h("p", {}, tr("The account is deleted and logged out everywhere. Your campaigns stay as they are.")), tr("Delete"), async () => {
+    await api("DELETE", "/users/" + u.id);
+    return backTo(playersDialog, tr("{name} was deleted.", { name: u.name }));
+  });
 }
 
 /* ---------- categories ---------- */
@@ -1079,7 +1187,7 @@ function campaignDialog() {
 }
 
 async function settingsDialog() {
-  if (!me.gm) return dialog(tr("Settings"), [h("section", {}, h("h3", {}, tr("Language")), languagePicker()), await aboutSection()], null, null, true);
+  if (!me.gm) return dialog(tr("Settings"), [h("section", {}, h("h3", {}, tr("Language")), languagePicker()), accountSection(), await aboutSection()], null, null, true);
   const list = await api("GET", "/campaigns");
   const row = (c) => {
     const name = h("input", { value: c.name, maxLength: 200 });
@@ -1114,6 +1222,7 @@ async function settingsDialog() {
     h("section", {}, h("h3", {}, tr("Export & import")),
       h("p", { className: "soft" }, tr("Export saves the campaigns you choose as one .cognicon file, with pictures, folders, relations and GM notes. Import adds everything in such a file as new campaigns.")),
       h("div", { className: "row halves" }, list.length > 0 && h("button", { type: "button", className: "save", onclick: () => exportDialog(list) }, h("i"), tr("Export campaigns")), pick, file)),
+    !local && accountSection(),
     !local && h("section", {}, h("h3", {}, tr("Player accounts")), h("p", { className: "soft" }, tr("Players log in with their own name and password and see only what you reveal.")),
       h("div", { className: "row" }, h("button", { type: "button", className: "quiet", onclick: act(playersDialog) }, tr("Manage player accounts")))),
     await aboutSection()], null, null, true);
@@ -1270,16 +1379,6 @@ function importDialog() {
   if (!local) act(find)();
 }
 
-async function playersDialog() {
-  const users = await api("GET", "/users");
-  const name = h("input", { required: true, maxLength: 40, autocomplete: "off" });
-  const password = h("input", { type: "password", required: true, minLength: 12, autocomplete: "new-password" });
-  dialog(tr("Players"), [users.filter((u) => !u.gm).map((u) => h("div", { className: "row" }, h("span", { className: "grow" }, u.name),
-    h("button", { type: "button", className: "danger", onclick: act(async () => { await api("DELETE", "/users/" + u.id); await playersDialog(); }) }, tr("Remove")))),
-    h("h3", {}, tr("Add a player")), field(tr("Name"), name), field(tr("Password, at least 12 characters"), password)], tr("Add player"),
-    async () => { await api("POST", "/users", { name: name.value, password: password.value }); toast(tr("{name} can now log in.", { name: name.value })); });
-}
-
 async function loadCampaigns() {
   const list = await api("GET", "/campaigns");
   const saved = +localStorage.getItem("campaign");
@@ -1318,6 +1417,7 @@ async function start() {
   ({ user: me, local } = state);
   if (state.needs_setup) return setupGate();
   if (!me) return loginGate();
+  if (me.must_change) return ownPasswordGate();
   if (me.gm && !me.two_factor) return twoFactorGate();
   if (shared) {
     me = { ...me, gm: false };
