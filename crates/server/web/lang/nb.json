@@ -281,6 +281,7 @@
   "Tick at least one character.": "Kryss av for minst én karakter.",
   "Tick every character this player plays, second forms too. They then see only these and their revealed relations. With none ticked, they see everything you have revealed.": "Kryss av for hver karakter spilleren har, også andre former. Da ser spilleren bare disse og de avslørte relasjonene deres. Uten kryss vises alt du har avslørt.",
   "Ticked entries are added, or updated if you already have them. Unticking an entry you already have only skips the update; it stays in your campaign.": "Elementer som er huket av, legges til, eller oppdateres hvis du allerede har dem. Fjerner du haken for et element du allerede har, hoppes bare oppdateringen over; elementet blir værende i kampanjen din.",
+  "To add relations you need a character of your own. Ask your GM to link one to you.": "For å legge til relasjoner trenger du en egen karakter. Be GM-en om å knytte en til deg.",
   "Trust": "Tillit",
   "Two-factor code": "Tofaktorkode",
   "Two-factor login asks for a code from your phone as well as your password.": "Tofaktorinnlogging ber om en kode fra telefonen i tillegg til passordet.",

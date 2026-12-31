@@ -281,6 +281,7 @@
   "Tick at least one character.": "キャラクターを1人以上選んでください。",
   "Tick every character this player plays, second forms too. They then see only these and their revealed relations. With none ticked, they see everything you have revealed.": "このプレイヤーが使うキャラクターを、別形態も含めてすべて選んでください。選んだキャラクターと公開済みの関係だけが見えるようになります。何も選ばなければ、公開したものがすべて見えます。",
   "Ticked entries are added, or updated if you already have them. Unticking an entry you already have only skips the update; it stays in your campaign.": "チェックした項目は追加され、すでにある場合は更新されます。すでにある項目のチェックを外しても、更新されないだけで、キャンペーンには残ります。",
+  "To add relations you need a character of your own. Ask your GM to link one to you.": "関係を追加するには自分のキャラクターが必要です。GMに割り当ててもらってください。",
   "Trust": "信頼",
   "Two-factor code": "2段階認証コード",
   "Two-factor login asks for a code from your phone as well as your password.": "2段階認証では、パスワードに加えてスマホのコードを入力します。",

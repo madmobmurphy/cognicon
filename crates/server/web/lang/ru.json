@@ -281,6 +281,7 @@
   "Tick at least one character.": "Отметьте хотя бы одного персонажа.",
   "Tick every character this player plays, second forms too. They then see only these and their revealed relations. With none ticked, they see everything you have revealed.": "Отметьте всех персонажей этого игрока, включая другие облики. Тогда он увидит только их и их открытые связи. Если ничего не отмечено, он видит всё, что вы открыли.",
   "Ticked entries are added, or updated if you already have them. Unticking an entry you already have only skips the update; it stays in your campaign.": "Отмеченные элементы будут добавлены или обновлены, если они уже есть. Если снять отметку с имеющегося элемента, он просто не обновится и останется в кампании.",
+  "To add relations you need a character of your own. Ask your GM to link one to you.": "Чтобы добавлять связи, нужен свой персонаж. Попросите мастера привязать его к вам.",
   "Trust": "Доверие",
   "Two-factor code": "Код двухфакторного входа",
   "Two-factor login asks for a code from your phone as well as your password.": "При двухфакторном входе, кроме пароля, нужен код с телефона.",

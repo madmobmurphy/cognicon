@@ -281,6 +281,7 @@
   "Tick at least one character.": "Valitse vähintään yksi hahmo.",
   "Tick every character this player plays, second forms too. They then see only these and their revealed relations. With none ticked, they see everything you have revealed.": "Valitse kaikki hahmot, joita tämä pelaaja pelaa, myös toiset muodot. Silloin hän näkee vain ne ja niiden paljastetut suhteet. Jos mitään ei ole valittu, hän näkee kaiken, minkä olet paljastanut.",
   "Ticked entries are added, or updated if you already have them. Unticking an entry you already have only skips the update; it stays in your campaign.": "Valitut kohteet lisätään, tai päivitetään, jos ne ovat jo kampanjassasi. Jos poistat valinnan kohteelta, joka sinulla jo on, vain päivitys ohitetaan ja kohde pysyy kampanjassasi.",
+  "To add relations you need a character of your own. Ask your GM to link one to you.": "Suhteiden lisäämiseen tarvitset oman hahmon. Pyydä PJ:tä liittämään sinulle sellainen.",
   "Trust": "Luottamus",
   "Two-factor code": "Vahvistuskoodi",
   "Two-factor login asks for a code from your phone as well as your password.": "Kaksivaiheinen kirjautuminen pyytää salasanan lisäksi koodin puhelimestasi.",

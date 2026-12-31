@@ -281,6 +281,7 @@
   "Tick at least one character.": "Bocka för minst en karaktär.",
   "Tick every character this player plays, second forms too. They then see only these and their revealed relations. With none ticked, they see everything you have revealed.": "Bocka för varje karaktär som spelaren har, även andra former. Då syns bara de och deras avslöjade relationer. Om inget är förbockat syns allt du har avslöjat.",
   "Ticked entries are added, or updated if you already have them. Unticking an entry you already have only skips the update; it stays in your campaign.": "Markerade poster läggs till, eller uppdateras om du redan har dem. Om du avmarkerar en post som du redan har hoppas bara uppdateringen över; posten finns kvar i din kampanj.",
+  "To add relations you need a character of your own. Ask your GM to link one to you.": "För att lägga till relationer behöver du en egen karaktär. Be din SL att koppla en till dig.",
   "Trust": "Tillit",
   "Two-factor code": "Tvåfaktorskod",
   "Two-factor login asks for a code from your phone as well as your password.": "Tvåfaktorsinloggning ber om en kod från din telefon utöver lösenordet.",

@@ -281,6 +281,7 @@
   "Tick at least one character.": "Позначте хоча б одного персонажа.",
   "Tick every character this player plays, second forms too. They then see only these and their revealed relations. With none ticked, they see everything you have revealed.": "Позначте всіх персонажів цього гравця, зокрема інші подоби. Тоді він бачитиме лише їх та їхні відкриті зв’язки. Якщо нічого не позначено, він бачить усе, що ви відкрили.",
   "Ticked entries are added, or updated if you already have them. Unticking an entry you already have only skips the update; it stays in your campaign.": "Позначені елементи буде додано або оновлено, якщо вони вже є. Якщо зняти позначку з наявного елемента, він просто не оновиться й залишиться в кампанії.",
+  "To add relations you need a character of your own. Ask your GM to link one to you.": "Щоб додавати зв’язки, потрібен власний персонаж. Попросіть майстра прив’язати його до вас.",
   "Trust": "Довіра",
   "Two-factor code": "Код двофакторного входу",
   "Two-factor login asks for a code from your phone as well as your password.": "Двофакторний вхід, крім пароля, потребує коду з телефона.",

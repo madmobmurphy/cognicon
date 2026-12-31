@@ -281,6 +281,7 @@
   "Tick at least one character.": "请至少勾选一个角色。",
   "Tick every character this player plays, second forms too. They then see only these and their revealed relations. With none ticked, they see everything you have revealed.": "勾选该玩家扮演的所有角色，包括第二形态。之后该玩家只能看到这些角色及其已公开的关系。如果一个都不勾选，则能看到你公开的所有内容。",
   "Ticked entries are added, or updated if you already have them. Unticking an entry you already have only skips the update; it stays in your campaign.": "勾选的条目会被添加；如果已经存在，则会更新。取消勾选已有的条目只会跳过更新，它仍会留在你的战役中。",
+  "To add relations you need a character of your own. Ask your GM to link one to you.": "要添加关系，你需要有自己的角色。请让 GM 为你关联一个。",
   "Trust": "信任",
   "Two-factor code": "双重验证码",
   "Two-factor login asks for a code from your phone as well as your password.": "双重验证除密码外，还需要手机上的验证码。",

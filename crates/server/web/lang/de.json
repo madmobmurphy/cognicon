@@ -281,6 +281,7 @@
   "Tick at least one character.": "Kreuze mindestens einen Charakter an.",
   "Tick every character this player plays, second forms too. They then see only these and their revealed relations. With none ticked, they see everything you have revealed.": "Kreuze jeden Charakter an, den dieser Spieler spielt, auch zweite Formen. Er sieht dann nur diese und ihre aufgedeckten Beziehungen. Ist nichts angekreuzt, sieht er alles, was du aufgedeckt hast.",
   "Ticked entries are added, or updated if you already have them. Unticking an entry you already have only skips the update; it stays in your campaign.": "Angehakte Einträge werden hinzugefügt oder aktualisiert, falls du sie schon hast. Wenn du bei einem vorhandenen Eintrag den Haken entfernst, wird nur die Aktualisierung übersprungen; er bleibt in deiner Kampagne.",
+  "To add relations you need a character of your own. Ask your GM to link one to you.": "Um Beziehungen hinzuzufügen, brauchst du einen eigenen Charakter. Bitte deine SL, dir einen zuzuordnen.",
   "Trust": "Vertrauen",
   "Two-factor code": "Zwei-Faktor-Code",
   "Two-factor login asks for a code from your phone as well as your password.": "Die Zwei-Faktor-Anmeldung fragt zusätzlich zum Passwort nach einem Code von deinem Handy.",

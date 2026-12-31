@@ -281,6 +281,7 @@
   "Tick at least one character.": "Spunta almeno un personaggio.",
   "Tick every character this player plays, second forms too. They then see only these and their revealed relations. With none ticked, they see everything you have revealed.": "Spunta ogni personaggio di questo giocatore, anche le seconde forme. Vedrà solo questi e le loro relazioni rivelate. Se non spunti nulla, vedrà tutto ciò che hai rivelato.",
   "Ticked entries are added, or updated if you already have them. Unticking an entry you already have only skips the update; it stays in your campaign.": "Gli elementi spuntati vengono aggiunti, o aggiornati se li hai già. Se togli la spunta a un elemento che hai già, salti solo l’aggiornamento; resta nella tua campagna.",
+  "To add relations you need a character of your own. Ask your GM to link one to you.": "Per aggiungere relazioni ti serve un personaggio tuo. Chiedi al master di collegartene uno.",
   "Trust": "Fiducia",
   "Two-factor code": "Codice di verifica",
   "Two-factor login asks for a code from your phone as well as your password.": "La verifica in due passaggi chiede un codice dal telefono oltre alla password.",

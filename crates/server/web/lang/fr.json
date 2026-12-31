@@ -281,6 +281,7 @@
   "Tick at least one character.": "Coche au moins un personnage.",
   "Tick every character this player plays, second forms too. They then see only these and their revealed relations. With none ticked, they see everything you have revealed.": "Coche chaque personnage que ce joueur incarne, y compris ses autres formes. Il ne verra que ceux-ci et leurs relations révélées. Si rien n’est coché, il voit tout ce que tu as révélé.",
   "Ticked entries are added, or updated if you already have them. Unticking an entry you already have only skips the update; it stays in your campaign.": "Les éléments cochés sont ajoutés, ou mis à jour si tu les as déjà. Décocher un élément que tu as déjà évite seulement la mise à jour ; il reste dans ta campagne.",
+  "To add relations you need a character of your own. Ask your GM to link one to you.": "Pour ajouter des relations, il te faut ton propre personnage. Demande à ton MJ de t’en associer un.",
   "Trust": "Confiance",
   "Two-factor code": "Code d’authentification",
   "Two-factor login asks for a code from your phone as well as your password.": "La double authentification demande un code de ton téléphone en plus du mot de passe.",

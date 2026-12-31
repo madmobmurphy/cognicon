@@ -853,7 +853,7 @@ function entryMenu(e, at) {
     return showMenu(at, [[tr("Show to players…"), () => visibilityDialog(list)], toggle(ids, !off, off ? trn(list.length, "Show {n} entry on my map", "Show {n} entries on my map") : trn(list.length, "Hide {n} entry on my map", "Hide {n} entries on my map")), [trn(list.length, "Delete {n} entry…", "Delete {n} entries…"), () => removeManyDialog(list), true]]);
   }
   const own = toggle([e.id], !off, off ? tr("Show on my map") : tr("Hide on my map"));
-  if (!me.gm) return showMenu(at, [...ownCharacters().filter((c) => c !== e.id).map((c) => [tr("How {name} sees {other}", { name: entity(c).name, other: e.name }) + "…", () => stanceDialog(c, e.id)]), own]);
+  if (!me.gm) return showMenu(at, [ownCharacters().includes(e.id) && graph.entities.length > 1 && [tr("Add relation…"), () => stanceDialog(e.id)], ...ownCharacters().filter((c) => c !== e.id).map((c) => [tr("How {name} sees {other}", { name: entity(c).name, other: e.name }) + "…", () => stanceDialog(c, e.id)]), own]);
   select(e.id);
   showMenu(at, [[tr("Edit…"), () => entityDialog(e)], [tr("Add relation…"), () => relationDialog({ from: e.id })], [tr("Show to players…"), () => visibilityDialog([e])],
     isPlayer(e) && [tr("Player view…"), () => playerViewDialog(e.id)], own, [tr("Delete…"), () => removeDialog(e), true]]);
@@ -1015,6 +1015,15 @@ function visibleTo(e) {
     e.introduced && tr("Also shown without a relation.")].filter(Boolean).join(" ");
 }
 
+/** The button in an entry's details with which players add or change a relation of their own characters. */
+function playerRelation(id, speaks) {
+  if (!speaks.length) return !shared && h("p", { className: "soft" }, tr("To add relations you need a character of your own. Ask your GM to link one to you."));
+  if (graph.entities.length < 2) return null;
+  const mine = speaks.includes(id), others = speaks.filter((own) => own !== id);
+  const open = others.find((own) => !graph.relations.some((r) => r.from === own && r.to === id));
+  return h("div", { className: "row" }, h("button", { onclick: () => (mine ? stanceDialog(id) : stanceDialog(open ?? others[0], id)) }, mine || open ? tr("Add relation") : tr("Edit relation")));
+}
+
 function select(id) {
   selected = id;
   marked.clear();
@@ -1059,6 +1068,7 @@ function select(id) {
       h("h3", {}, tr("How {name} sees others", { name: e.name })), ...(out.length ? out.map((r) => bond(r, r.to)) : [h("p", { className: "soft" }, tr("No opinions recorded."))]),
       h("h3", {}, tr("How others see {name}", { name: e.name })), ...(into.length ? into.map((r) => bond(r, r.from)) : [h("p", { className: "soft" }, tr("No opinions recorded."))]),
       ...notesSection(e),
+      !me.gm && playerRelation(id, speaks),
       me.gm && h("div", { className: "row" }, h("button", { onclick: () => relationDialog({ from: id }) }, tr("Add relation")),
         h("button", { className: "quiet", onclick: () => entityDialog(e) }, tr("Edit")),
         isPlayer(e) && h("button", { className: "quiet", onclick: () => playerViewDialog(e.id) }, tr("Player view"))),
@@ -1182,13 +1192,35 @@ function feeling(value) {
 
 /** A player decides how one of their own characters sees someone. */
 function stanceDialog(from, to) {
-  const now = graph.relations.find((r) => r.from === from && r.to === to), { slider, row } = feeling(now?.attitude ?? 0);
-  const label = h("input", { value: now?.label || "", placeholder: tr("owes a life debt"), maxLength: 120 });
-  const [open, openRow] = check(tr("Other players can see this"), now?.revealed || false);
-  dialog(tr("How {name} sees {other}", { name: entity(from).name, other: entity(to).name }), [row, field(tr("In a few words"), label), openRow, h("p", { className: "soft" }, tr("Your GM can always see this."))], tr("Save"), async () => {
-    await api("POST", `/campaigns/${campaign}/stance`, { from, to, attitude: +slider.value, label: label.value, revealed: open.checked });
+  const find = (a, b) => graph.relations.find((r) => r.from === a && r.to === b), others = (own) => graph.entities.filter((e) => e.id !== own);
+  // Without a target, start with someone this character has no relation with yet.
+  to ??= (others(from).find((e) => !find(from, e.id)) || others(from)[0]).id;
+  const editing = !!find(from, to), option = (e) => h("option", { value: e.id }, `${e.name} (${typeName(e)})`);
+  const who = h("select", { disabled: editing }, ownCharacters().map((id) => option(entity(id)))), whom = h("select", { disabled: editing });
+  const { slider, row } = feeling(0);
+  const label = h("input", { placeholder: tr("owes a life debt"), maxLength: 120 });
+  const [open, openRow] = check(tr("Other players can see this"), false);
+  const fill = () => {
+    const now = find(+who.value, +whom.value);
+    slider.value = now?.attitude ?? 0;
+    slider.oninput();
+    label.value = now?.label || "";
+    open.checked = now?.revealed || false;
+  };
+  const targets = (chosen) => {
+    whom.replaceChildren(...others(+who.value).map(option));
+    if (chosen !== +who.value) whom.value = chosen;
+    fill();
+  };
+  who.value = from;
+  targets(to);
+  who.onchange = () => targets(+whom.value);
+  whom.onchange = fill;
+  dialog(editing ? tr("Edit relation") : tr("Add a relation"), [field(tr("Who"), who), field(tr("Sees"), whom), row, field(tr("In a few words"), label), openRow, h("p", { className: "soft" }, tr("Your GM can always see this."))], tr("Save"), async () => {
+    const a = +who.value, b = +whom.value;
+    await api("POST", `/campaigns/${campaign}/stance`, { from: a, to: b, attitude: +slider.value, label: label.value, revealed: open.checked });
     await load();
-    select(to);
+    select(selected === a ? a : b);
   });
 }
 

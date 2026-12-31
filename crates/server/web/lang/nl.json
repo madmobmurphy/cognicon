@@ -281,6 +281,7 @@
   "Tick at least one character.": "Vink minstens één personage aan.",
   "Tick every character this player plays, second forms too. They then see only these and their revealed relations. With none ticked, they see everything you have revealed.": "Vink elk personage aan dat deze speler speelt, ook tweede vormen. De speler ziet dan alleen die en hun onthulde relaties. Is er niets aangevinkt, dan ziet de speler alles wat je hebt onthuld.",
   "Ticked entries are added, or updated if you already have them. Unticking an entry you already have only skips the update; it stays in your campaign.": "Aangevinkte elementen worden toegevoegd, of bijgewerkt als je ze al hebt. Vink je een element uit dat je al hebt, dan wordt alleen de update overgeslagen; het blijft in je campagne.",
+  "To add relations you need a character of your own. Ask your GM to link one to you.": "Om relaties toe te voegen heb je een eigen personage nodig. Vraag je DM er een aan je te koppelen.",
   "Trust": "Vertrouwen",
   "Two-factor code": "Verificatiecode",
   "Two-factor login asks for a code from your phone as well as your password.": "Tweestapsverificatie vraagt naast je wachtwoord ook om een code van je telefoon.",
