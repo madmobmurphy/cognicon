@@ -736,3 +736,30 @@ fn players_can_only_speak_for_their_own_characters() {
     let r = t.s.graph(t.c, Viewer::Gm).unwrap().relations.remove(0);
     assert_eq!((r.attitude, r.gm_notes.as_str()), (-2, "curse\n\u{21a9} 3 charmed"));
 }
+
+#[test]
+fn players_can_take_back_how_their_character_sees_someone() {
+    let t = table();
+    t.show(t.voss, true, None);
+    t.show(t.borin, true, None);
+    let gm_sets = |from, to, notes: &str, revealed| t.s.set_relation(t.c, &RelationInput { gm_notes: notes.into(), revealed, ..relation(from, to, -2, "") }).unwrap();
+    gm_sets(t.voss, t.mira, "", true);
+    t.stance(t.mira, t.voss, 0, true);
+    assert_eq!(t.view(Some(t.mira)), "Borin,Mira,Voss | Mira>Voss:0,Voss>Mira:-2");
+    let forget = |own: &[i64], from, to| t.s.remove_stance(t.c, own, from, to);
+    assert!(forget(&[t.mira], t.voss, t.mira).is_err(), "not how others see them");
+    assert!(forget(&[t.borin], t.mira, t.voss).is_err(), "not for someone else");
+    forget(&[t.mira], t.mira, t.voss).unwrap();
+    assert_eq!(t.view(Some(t.mira)), "Borin,Mira,Voss | ", "undecided again");
+    assert!(forget(&[t.mira], t.mira, t.voss).is_err());
+
+    // Set by the GM and visible: it can go, but notes stay with the GM.
+    gm_sets(t.mira, t.borin, "charmed", true);
+    forget(&[t.mira], t.mira, t.borin).unwrap();
+    assert_eq!(t.view(Some(t.mira)), "Borin,Mira,Voss | ");
+    let gm = t.s.graph(t.c, Viewer::Gm).unwrap();
+    let kept = gm.relations.iter().find(|r| r.from == t.mira).unwrap();
+    assert_eq!((kept.gm_notes.as_str(), kept.revealed, kept.by_player), ("charmed", false, false));
+    // A hidden one answers as if it did not exist.
+    assert_eq!(forget(&[t.mira], t.mira, t.borin).unwrap_err().to_string(), forget(&[t.mira], t.mira, 9999).unwrap_err().to_string());
+}

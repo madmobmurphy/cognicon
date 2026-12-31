@@ -688,6 +688,13 @@ async fn players_set_their_own_feelings_and_nothing_else() {
     assert_eq!(p.post(&format!("{base}/relations"), feel("Mira", "Borin")).await.status, 403);
     assert_eq!(p.send("POST", &stance, Some(feel("Mira", "Borin")), &[]).await.status, 403, "cross-site");
     assert_eq!(Client::new(&router).post(&stance, feel("Mira", "Borin")).await.status, 401);
+    // Taking it back works only for their own character.
+    let gone = |from: &str, to: &str| format!("{stance}/{}/{}", id[from], id[to]);
+    assert_eq!(Client::new(&router).send("DELETE", &gone("Mira", "Borin"), None, &own).await.status, 401);
+    assert_eq!(p.send("DELETE", &gone("Mira", "Borin"), None, &[]).await.status, 403, "cross-site");
+    assert_eq!(p.send("DELETE", &gone("Borin", "Mira"), None, &own).await.status, 400);
+    assert_eq!(p.send("DELETE", &gone("Mira", "Borin"), None, &own).await.status, 200);
+    assert!(!g.get(&format!("{base}/graph")).await.text().contains("owes me money"));
     // In a character's player view the GM can answer for the player.
     assert_eq!(g.post(&stance, feel("Borin", "Mira")).await.status, 400, "Borin cannot see Mira yet");
     g.send("PUT", &visibility, Some(json!({"ids": [id["Mira"]], "revealed": true, "introduced": true})), &own).await;

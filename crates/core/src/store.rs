@@ -727,6 +727,20 @@ impl Store {
         Ok(())
     }
 
+    /// Lets the player of the characters in `own` forget how one of them sees someone, also if
+    /// the GM had set it. GM notes are not theirs to delete, so with notes it only gets hidden.
+    pub fn remove_stance(&self, campaign: i64, own: &[i64], from: i64, to: i64) -> Result<()> {
+        ensure!(own.contains(&from), "choose one of your own characters");
+        // The same answer for hidden and missing relations.
+        let seen = self.graph(campaign, Viewer::Gm)?.for_characters(own);
+        let Some(relation) = seen.relations.iter().find(|r| r.from == from && r.to == to) else { bail!("not found in this campaign") };
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute("UPDATE relations SET revealed=0,by_player=0 WHERE id=?1 AND trim(gm_notes)<>''", [relation.id])?;
+        tx.execute("DELETE FROM relations WHERE id=?1 AND trim(gm_notes)=''", [relation.id])?;
+        Ok(tx.commit()?)
+    }
+
     /// Adds a note of a player to an entry they can see.
     pub fn add_note(&self, campaign: i64, entity: i64, user: i64, author: &str, n: &NoteInput) -> Result<i64> {
         let text = check_note(n)?;

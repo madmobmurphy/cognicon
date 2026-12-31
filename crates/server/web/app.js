@@ -1216,7 +1216,8 @@ function stanceDialog(from, to) {
   targets(to);
   who.onchange = () => targets(+whom.value);
   whom.onchange = fill;
-  dialog(editing ? tr("Edit relation") : tr("Add a relation"), [field(tr("Who"), who), field(tr("Sees"), whom), row, field(tr("In a few words"), label), openRow, h("p", { className: "soft" }, tr("Your GM can always see this."))], tr("Save"), async () => {
+  dialog(editing ? tr("Edit relation") : tr("Add a relation"), [field(tr("Who"), who), field(tr("Sees"), whom), row, field(tr("In a few words"), label), openRow, h("p", { className: "soft" }, tr("Your GM can always see this.")),
+    editing && h("div", { className: "row" }, h("button", { type: "button", className: "danger", onclick: () => removeStanceDialog(from, to) }, tr("Delete relation")))], tr("Save"), async () => {
     const a = +who.value, b = +whom.value;
     await api("POST", `/campaigns/${campaign}/stance`, { from: a, to: b, attitude: +slider.value, label: label.value, revealed: open.checked });
     await load();
@@ -1252,6 +1253,15 @@ function notesSection(e) {
     h("p", { className: "words" }, n.text),
     (n.mine || me.gm) && h("div", { className: "row" }, n.mine && button(tr("Edit"), "quiet", () => noteDialog(e, n)), button(tr("Delete…"), "quiet", () => removeNoteDialog(n))))),
     writes && h("div", { className: "row" }, button(tr("Add note"), "green", () => noteDialog(e)))];
+}
+
+/** A player takes back how their character sees someone. */
+function removeStanceDialog(from, to) {
+  const names = { name: entity(from).name, other: entity(to).name };
+  dialog(tr("Delete relation"), [h("p", {}, h("b", {}, tr("How {name} sees {other}", names))), h("p", {}, tr("You can decide again later. How {other} feels about {name} may be hidden until then. If nothing else connects you, {other} can disappear from your map until your GM shows it again.", names))], tr("Delete"), async () => {
+    await api("DELETE", `/campaigns/${campaign}/stance/${from}/${to}`);
+    await load();
+  });
 }
 
 /** Who may see these entries, and whether they show up before there is a relation. */

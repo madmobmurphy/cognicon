@@ -298,6 +298,7 @@
   "Who can see {name}?": "Кому видно «{name}»?",
   "Who can see {n} entries?": {"one": "Кому видно {n} элемент?", "few": "Кому видно {n} элемента?", "many": "Кому видно {n} элементов?", "other": "Кому видно {n} элемента?"},
   "World": "Мир",
+  "You can decide again later. How {other} feels about {name} may be hidden until then. If nothing else connects you, {other} can disappear from your map until your GM shows it again.": "Позже можно решить снова. Отношение {other} → {name} до тех пор может быть скрыто. Если вас больше ничего не связывает, {other} может исчезнуть с вашей карты, пока мастер не покажет этот элемент снова.",
   "You have hidden everything here.": "Вы скрыли здесь всё.",
   "You have no character here. Ask your GM to link one to you.": "У вас здесь нет персонажа. Попросите мастера привязать его к вам.",
   "You then see everything again, including hidden entries, GM notes and private player notes.": "Тогда вы снова видите всё, включая скрытые элементы, заметки мастера и личные заметки игроков.",

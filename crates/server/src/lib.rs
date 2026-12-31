@@ -582,14 +582,23 @@ async fn set_visibility(State(app): State<App>, _: Gm, UrlPath(c): UrlPath<i64>,
     Ok(Json(json!({ "ok": true })))
 }
 
+/// The characters someone can decide for, when they want to do so for `from`.
+fn speaks_for(app: &App, user: &User, c: i64, from: i64) -> Result<Vec<i64>, Failure> {
+    if viewer(user) == Viewer::Gm {
+        app.store.character_graph(c, from)?;
+        return Ok(vec![from]);
+    }
+    Ok(app.store.player_graph(c, user.id)?.1.unwrap_or_default())
+}
+
+async fn remove_stance(State(app): State<App>, Member(user): Member, UrlPath((c, from, to)): UrlPath<(i64, i64, i64)>) -> Reply {
+    app.store.remove_stance(c, &speaks_for(&app, &user, c, from)?, from, to)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
 /// Players decide for their own characters. The GM can do it in the player view of a character.
 async fn set_stance(State(app): State<App>, Member(user): Member, UrlPath(c): UrlPath<i64>, Json(b): Json<StanceInput>) -> Reply {
-    let own = if viewer(&user) == Viewer::Gm {
-        app.store.character_graph(c, b.from)?;
-        vec![b.from]
-    } else {
-        app.store.player_graph(c, user.id)?.1.unwrap_or_default()
-    };
+    let own = speaks_for(&app, &user, c, b.from)?;
     app.store.set_stance(c, &own, &b)?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -918,6 +927,7 @@ pub fn app(state: App) -> Router {
         .route("/api/campaigns/{c}/entities/{id}/notes", post(add_note))
         .route("/api/campaigns/{c}/notes/{id}", put(edit_note).delete(remove_note))
         .route("/api/campaigns/{c}/stance", post(set_stance))
+        .route("/api/campaigns/{c}/stance/{from}/{to}", delete(remove_stance))
         .route("/api/campaigns/{c}/visibility", put(set_visibility))
         .route("/api/campaigns/{c}/relations/{id}", delete(remove_relation))
         .route("/api/foundry/worlds", get(worlds))
