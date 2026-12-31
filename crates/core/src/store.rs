@@ -52,6 +52,27 @@ pub struct RelationInput {
     pub reveal_entries: bool,
 }
 
+/// How a player says their character feels about someone.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct StanceInput {
+    pub from: i64,
+    pub to: i64,
+    pub attitude: i64,
+    pub label: String,
+    /// Whether other players can see it. The GM always can.
+    pub revealed: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct VisibilityInput {
+    pub ids: Vec<i64>,
+    pub revealed: bool,
+    pub introduced: bool,
+    pub audience: Option<Vec<i64>>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Branch {
@@ -101,6 +122,11 @@ pub struct Entity {
     pub description: String,
     pub gm_notes: String,
     pub revealed: bool,
+    /// Also shown to a character it has no relation with yet. What it feels for them
+    /// stays back until their player has decided how they feel about it.
+    pub introduced: bool,
+    /// The only characters whose players may see it, or `None` for everyone.
+    pub audience: Option<Vec<i64>>,
     pub image: Option<String>,
     pub x: Option<f64>,
     pub y: Option<f64>,
@@ -115,6 +141,30 @@ pub struct Relation {
     pub label: String,
     pub gm_notes: String,
     pub revealed: bool,
+    /// Chosen by the player of `from`, who then always sees it.
+    pub by_player: bool,
+}
+
+/// Something a player wrote about an entry.
+#[derive(Debug, Clone, Serialize)]
+pub struct Note {
+    pub id: i64,
+    pub entity: i64,
+    pub author: String,
+    pub text: String,
+    /// Private notes are only for their author and the GM.
+    pub public: bool,
+    /// Whether the viewer wrote it.
+    pub mine: bool,
+    #[serde(skip)]
+    user: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct NoteInput {
+    pub text: String,
+    pub public: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -123,10 +173,11 @@ pub struct Graph {
     pub folders: Vec<Folder>,
     pub entities: Vec<Entity>,
     pub relations: Vec<Relation>,
+    pub notes: Vec<Note>,
 }
 
 pub const FILE_FORMAT: &str = "cognicon-campaign";
-const FILE_VERSION: u32 = 1;
+const FILE_VERSION: u32 = 2;
 
 /// A whole campaign as saved to a file. Ids only have meaning inside the file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +190,8 @@ pub struct CampaignFile {
     pub folders: Vec<ExportedFolder>,
     pub entities: Vec<ExportedEntity>,
     pub relations: Vec<ExportedRelation>,
+    #[serde(default)]
+    pub notes: Vec<ExportedNote>,
     /// Foundry ids that were deleted or left out.
     #[serde(default)]
     pub skipped: Vec<String>,
@@ -182,6 +235,10 @@ pub struct ExportedEntity {
     pub description: String,
     pub gm_notes: String,
     pub revealed: bool,
+    #[serde(default)]
+    pub introduced: bool,
+    #[serde(default)]
+    pub audience: Option<Vec<i64>>,
     pub image: Option<String>,
     pub x: Option<f64>,
     pub y: Option<f64>,
@@ -200,6 +257,17 @@ pub struct ExportedRelation {
     pub label: String,
     pub gm_notes: String,
     pub revealed: bool,
+    #[serde(default)]
+    pub by_player: bool,
+}
+
+/// Accounts stay on their server, so a copied note only keeps the name of its author.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportedNote {
+    pub entity: i64,
+    pub author: String,
+    pub text: String,
+    pub public: bool,
 }
 
 pub struct Store {
@@ -220,17 +288,24 @@ CREATE TABLE IF NOT EXISTS entities(
   id INTEGER PRIMARY KEY, campaign INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
   name TEXT NOT NULL, kind TEXT NOT NULL, folder INTEGER REFERENCES folders(id) ON DELETE SET NULL,
   alignment TEXT, description TEXT NOT NULL DEFAULT '', gm_notes TEXT NOT NULL DEFAULT '',
-  revealed INTEGER NOT NULL DEFAULT 0, image TEXT, x REAL, y REAL, moved INTEGER NOT NULL DEFAULT 0, position INTEGER,
+  revealed INTEGER NOT NULL DEFAULT 0, introduced INTEGER NOT NULL DEFAULT 0, limited INTEGER NOT NULL DEFAULT 0,
+  image TEXT, x REAL, y REAL, moved INTEGER NOT NULL DEFAULT 0, position INTEGER,
   category INTEGER REFERENCES categories(id) ON DELETE SET NULL, foundry_id TEXT, UNIQUE(campaign, foundry_id));
 CREATE TABLE IF NOT EXISTS relations(
   id INTEGER PRIMARY KEY, campaign INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
   source INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
   target INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
   attitude INTEGER NOT NULL, label TEXT NOT NULL, gm_notes TEXT NOT NULL DEFAULT '',
-  revealed INTEGER NOT NULL DEFAULT 0, UNIQUE(source, target));
+  revealed INTEGER NOT NULL DEFAULT 0, by_player INTEGER NOT NULL DEFAULT 0, UNIQUE(source, target));
+CREATE TABLE IF NOT EXISTS audience(
+  entity INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+  character INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE, PRIMARY KEY(entity, character));
 CREATE TABLE IF NOT EXISTS skipped(
   campaign INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
   foundry_id TEXT NOT NULL, PRIMARY KEY(campaign, foundry_id));
+CREATE TABLE IF NOT EXISTS notes(
+  id INTEGER PRIMARY KEY, entity INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+  user INTEGER, author TEXT NOT NULL, text TEXT NOT NULL, public INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS linked_users(user INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS linked_characters(
   user INTEGER NOT NULL REFERENCES linked_users(user) ON DELETE CASCADE,
@@ -260,6 +335,13 @@ fn clean_name(name: &str) -> Result<&str> {
     ensure!(!name.is_empty(), "a name is required");
     ensure!(name.chars().count() <= 200, "that name is too long");
     Ok(name)
+}
+
+fn check_note(n: &NoteInput) -> Result<&str> {
+    let text = n.text.trim();
+    ensure!(!text.is_empty(), "the note is empty");
+    ensure!(text.chars().count() <= 4000, "that text is too long");
+    Ok(text)
 }
 
 fn belongs(db: &Connection, table: &str, campaign: i64, id: i64) -> Result<()> {
@@ -310,6 +392,9 @@ impl Store {
             ("0.6", "folders", "position", "INTEGER"),
             ("0.7", "entities", "category", "INTEGER REFERENCES categories(id) ON DELETE SET NULL"),
             ("0.8", "folders", "renamed", "INTEGER NOT NULL DEFAULT 0"),
+            ("0.11", "entities", "introduced", "INTEGER NOT NULL DEFAULT 0"),
+            ("0.11", "entities", "limited", "INTEGER NOT NULL DEFAULT 0"),
+            ("0.11", "relations", "by_player", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             let existing = columns(table)?;
             if existing.is_empty() || existing.contains(column) {
@@ -602,6 +687,86 @@ impl Store {
         Ok(())
     }
 
+    /// Sets who may see these entries.
+    pub fn set_visibility(&self, campaign: i64, v: &VisibilityInput) -> Result<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        for id in v.audience.iter().flatten() {
+            belongs(&tx, "entities", campaign, *id)?;
+            let playable: bool = tx.query_row("SELECT kind='player' AND category IS NULL FROM entities WHERE id=?1", [id], |r| r.get(0))?;
+            ensure!(playable, "choose player characters only");
+        }
+        for id in &v.ids {
+            belongs(&tx, "entities", campaign, *id)?;
+            tx.execute("UPDATE entities SET revealed=?2,introduced=?3,limited=?4 WHERE id=?1", params![id, v.revealed, v.introduced, v.audience.is_some()])?;
+            tx.execute("DELETE FROM audience WHERE entity=?1", [id])?;
+            for character in v.audience.iter().flatten() {
+                tx.execute("INSERT OR IGNORE INTO audience VALUES(?1,?2)", [id, character])?;
+            }
+        }
+        Ok(tx.commit()?)
+    }
+
+    /// Lets the player of the characters in `own` decide how one of them sees someone.
+    pub fn set_stance(&self, campaign: i64, own: &[i64], s: &StanceInput) -> Result<()> {
+        ensure!(own.contains(&s.from), "choose one of your own characters");
+        ensure!((-3..=3).contains(&s.attitude), "attitude must be between -3 and 3");
+        ensure!(s.label.chars().count() <= 200, "that text is too long");
+        ensure!(s.from != s.to, "a relation needs two different entries");
+        // The same answer for hidden and missing entries, so nobody can search for secrets.
+        let seen = self.graph(campaign, Viewer::Gm)?.for_characters(own);
+        ensure!(seen.entities.iter().any(|e| e.id == s.to), "not found in this campaign");
+        // If the GM had set something in secret, it moves to the GM notes.
+        self.db().execute(
+            "INSERT INTO relations(campaign,source,target,attitude,label,revealed,by_player) VALUES(?1,?2,?3,?4,?5,?6,1)
+             ON CONFLICT(source,target) DO UPDATE SET
+               gm_notes=CASE WHEN by_player OR revealed THEN gm_notes ELSE trim(gm_notes||char(10)||'\u{21a9} '||attitude||' '||label, char(10)||' ') END,
+               attitude=excluded.attitude,label=excluded.label,revealed=excluded.revealed,by_player=1",
+            params![campaign, s.from, s.to, s.attitude, s.label.trim(), s.revealed],
+        )?;
+        Ok(())
+    }
+
+    /// Adds a note of a player to an entry they can see.
+    pub fn add_note(&self, campaign: i64, entity: i64, user: i64, author: &str, n: &NoteInput) -> Result<i64> {
+        let text = check_note(n)?;
+        let seen = self.player_graph(campaign, user)?.0;
+        ensure!(seen.entities.iter().any(|e| e.id == entity), "not found in this campaign");
+        let db = self.db();
+        db.execute("INSERT INTO notes(entity,user,author,text,public) VALUES(?1,?2,?3,?4,?5)", params![entity, user, author, text, n.public])?;
+        Ok(db.last_insert_rowid())
+    }
+
+    /// Only the author can change a note.
+    pub fn edit_note(&self, campaign: i64, id: i64, user: i64, n: &NoteInput) -> Result<()> {
+        let text = check_note(n)?;
+        let changed = self.db().execute(
+            "UPDATE notes SET text=?4,public=?5 WHERE id=?1 AND user=?3 AND entity IN (SELECT id FROM entities WHERE campaign=?2)",
+            params![id, campaign, user, text, n.public],
+        )?;
+        ensure!(changed == 1, "not found in this campaign");
+        Ok(())
+    }
+
+    /// Deletes a note, for its author or, without `user`, for the GM.
+    pub fn delete_note(&self, campaign: i64, id: i64, user: Option<i64>) -> Result<()> {
+        let changed = self.db().execute(
+            "DELETE FROM notes WHERE id=?1 AND (?3 IS NULL OR user=?3) AND entity IN (SELECT id FROM entities WHERE campaign=?2)",
+            params![id, campaign, user],
+        )?;
+        ensure!(changed == 1, "not found in this campaign");
+        Ok(())
+    }
+
+    /// For a deleted account: its characters are free, and its notes keep only the name.
+    pub fn forget_user(&self, user: i64) -> Result<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM linked_users WHERE user=?1", [user])?;
+        tx.execute("UPDATE notes SET user=NULL WHERE user=?1", [user])?;
+        Ok(tx.commit()?)
+    }
+
     pub fn delete_relation(&self, campaign: i64, id: i64) -> Result<()> {
         let db = self.db();
         belongs(&db, "relations", campaign, id)?;
@@ -661,10 +826,10 @@ impl Store {
             .query_map([campaign], |r| Ok(Folder { id: r.get(0)?, name: r.get(1)?, parent: r.get(2)?, active: r.get(3)? }))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut q = db.prepare(
-            "SELECT id,name,kind,folder,alignment,description,gm_notes,revealed,image,x,y,category
+            "SELECT id,name,kind,folder,alignment,description,gm_notes,revealed,image,x,y,category,introduced,limited
              FROM entities WHERE campaign=?1 ORDER BY position IS NULL,position,name COLLATE NOCASE",
         )?;
-        let entities = q
+        let mut entities = q
             .query_map([campaign], |r| {
                 Ok(Entity {
                     id: r.get(0)?,
@@ -679,11 +844,24 @@ impl Store {
                     x: r.get(9)?,
                     y: r.get(10)?,
                     category: r.get(11)?,
+                    introduced: r.get(12)?,
+                    audience: r.get::<_, bool>(13)?.then(Vec::new),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut audiences: HashMap<i64, Vec<i64>> = HashMap::new();
+        let mut q = db.prepare("SELECT a.entity,a.character FROM audience a JOIN entities e ON e.id=a.entity WHERE e.campaign=?1")?;
+        for pair in q.query_map([campaign], |r| Ok((r.get(0)?, r.get(1)?)))? {
+            let (entity, character) = pair?;
+            audiences.entry(entity).or_default().push(character);
+        }
+        for e in &mut entities {
+            if let (Some(audience), Some(found)) = (&mut e.audience, audiences.remove(&e.id)) {
+                *audience = found;
+            }
+        }
         let mut q = db.prepare(
-            "SELECT id,source,target,attitude,label,gm_notes,revealed FROM relations WHERE campaign=?1",
+            "SELECT id,source,target,attitude,label,gm_notes,revealed,by_player FROM relations WHERE campaign=?1",
         )?;
         let relations = q
             .query_map([campaign], |r| {
@@ -695,6 +873,7 @@ impl Store {
                     label: r.get(4)?,
                     gm_notes: r.get(5)?,
                     revealed: r.get(6)?,
+                    by_player: r.get(7)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -704,8 +883,22 @@ impl Store {
             .query_map([campaign], |r| Ok(Category { id: r.get(0)?, name: r.get(1)?, color: r.get(2)? }))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
-        let graph = Graph { categories, folders, entities, relations };
-        Ok(if viewer == Viewer::Player { graph.for_players(&[]) } else { graph })
+        let mut q = db.prepare("SELECT n.id,n.entity,n.author,n.text,n.public,n.user FROM notes n JOIN entities e ON e.id=n.entity WHERE e.campaign=?1 ORDER BY n.id")?;
+        let notes = q
+            .query_map([campaign], |r| Ok(Note { id: r.get(0)?, entity: r.get(1)?, author: r.get(2)?, text: r.get(3)?, public: r.get(4)?, user: r.get(5)?, mine: false }))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let graph = Graph { categories, folders, entities, relations, notes };
+        Ok(if viewer == Viewer::Player { graph.seen_by(None, None) } else { graph })
+    }
+
+    /// Everything, for a GM who may have written notes as a player before.
+    pub fn gm_graph(&self, campaign: i64, user: i64) -> Result<Graph> {
+        let mut graph = self.graph(campaign, Viewer::Gm)?;
+        for n in &mut graph.notes {
+            n.mine = n.user == Some(user);
+        }
+        Ok(graph)
     }
 
     /// What the player of one character may see: that character and its revealed ties.
@@ -713,7 +906,7 @@ impl Store {
         let graph = self.graph(campaign, Viewer::Gm)?;
         let is_player = graph.entities.iter().any(|e| e.id == character && e.kind == Kind::Player && e.category.is_none());
         ensure!(is_player, "choose a player character");
-        Ok(graph.for_characters(&[character]))
+        Ok(graph.seen_by(Some(&[character]), None))
     }
 
     /// Every player character in every campaign.
@@ -762,10 +955,10 @@ impl Store {
     /// What a player account may see, and which characters are its own if it is limited to some.
     pub fn player_graph(&self, campaign: i64, user: i64) -> Result<(Graph, Option<Vec<i64>>)> {
         let Some(linked) = self.linked_characters(user)? else {
-            return Ok((self.graph(campaign, Viewer::Player)?, None));
+            return Ok((self.graph(campaign, Viewer::Gm)?.seen_by(None, Some(user)), None));
         };
         let own: Vec<i64> = linked.into_iter().filter(|c| c.campaign == campaign).map(|c| c.id).collect();
-        Ok((self.graph(campaign, Viewer::Gm)?.for_characters(&own), Some(own)))
+        Ok((self.graph(campaign, Viewer::Gm)?.seen_by(Some(&own), Some(user)), Some(own)))
     }
 
     /// Campaign names can be spoilers too, so a limited account only gets those of its characters.
@@ -809,7 +1002,8 @@ impl Store {
         let (mut folder_ids, mut entity_ids) = (foundry("folders")?, foundry("entities")?);
         Ok(CampaignFile {
             format: FILE_FORMAT.into(),
-            version: FILE_VERSION,
+            // Older versions would show limited entries to everyone, so they must refuse the file.
+            version: if graph.entities.iter().any(|e| e.introduced || e.audience.is_some()) { FILE_VERSION } else { 1 },
             name,
             skipped,
             categories: graph.categories,
@@ -821,11 +1015,12 @@ impl Store {
                 position: entity_at.get(&e.id).copied(),
                 moved: entity_ids.get(&e.id).is_some_and(|id| moved.contains(id)), foundry_id: entity_ids.remove(&e.id), id: e.id, name: e.name, kind: e.kind, category: e.category, folder: e.folder,
                 alignment: e.alignment, description: e.description, gm_notes: e.gm_notes, revealed: e.revealed,
-                image: e.image, x: e.x, y: e.y,
+                introduced: e.introduced, audience: e.audience, image: e.image, x: e.x, y: e.y,
             }).collect(),
             relations: graph.relations.into_iter().map(|r| ExportedRelation {
-                from: r.from, to: r.to, attitude: r.attitude, label: r.label, gm_notes: r.gm_notes, revealed: r.revealed,
+                from: r.from, to: r.to, attitude: r.attitude, label: r.label, gm_notes: r.gm_notes, revealed: r.revealed, by_player: r.by_player,
             }).collect(),
+            notes: graph.notes.into_iter().map(|n| ExportedNote { entity: n.entity, author: n.author, text: n.text, public: n.public }).collect(),
         })
     }
 
@@ -883,20 +1078,30 @@ impl Store {
                 None => None,
             };
             tx.execute(
-                "INSERT INTO entities(campaign,name,kind,folder,alignment,description,gm_notes,revealed,image,x,y,foundry_id,moved,position,category)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                "INSERT INTO entities(campaign,name,kind,folder,alignment,description,gm_notes,revealed,image,x,y,foundry_id,moved,position,category,introduced,limited)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
                 params![campaign, clean_name(&e.name)?, kind_text(e.kind), folder, e.alignment, e.description,
-                    e.gm_notes, e.revealed, e.image, e.x, e.y, e.foundry_id, e.moved, e.position, category],
+                    e.gm_notes, e.revealed, e.image, e.x, e.y, e.foundry_id, e.moved, e.position, category, e.introduced, e.audience.is_some()],
             )?;
             ensure!(entities.insert(e.id, tx.last_insert_rowid()).is_none(), "an entry is listed twice");
+        }
+        for e in &file.entities {
+            for character in e.audience.iter().flatten() {
+                let Some(character) = entities.get(character) else { bail!("a relation points nowhere") };
+                tx.execute("INSERT OR IGNORE INTO audience VALUES(?1,?2)", [entities[&e.id], *character])?;
+            }
         }
         for r in &file.relations {
             let (Some(from), Some(to)) = (entities.get(&r.from), entities.get(&r.to)) else { bail!("a relation points nowhere") };
             ensure!(from != to && (-3..=3).contains(&r.attitude), "a relation is not valid");
             tx.execute(
-                "INSERT INTO relations(campaign,source,target,attitude,label,gm_notes,revealed) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                params![campaign, from, to, r.attitude, r.label, r.gm_notes, r.revealed],
+                "INSERT INTO relations(campaign,source,target,attitude,label,gm_notes,revealed,by_player) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![campaign, from, to, r.attitude, r.label, r.gm_notes, r.revealed, r.by_player],
             )?;
+        }
+        for n in &file.notes {
+            let Some(entity) = entities.get(&n.entity) else { bail!("a relation points nowhere") };
+            tx.execute("INSERT INTO notes(entity,author,text,public) VALUES(?1,?2,?3,?4)", params![entity, n.author, n.text, n.public])?;
         }
         for id in &file.skipped {
             tx.execute("INSERT OR IGNORE INTO skipped VALUES(?1,?2)", params![campaign, id])?;
@@ -906,31 +1111,64 @@ impl Store {
 }
 
 impl Graph {
-    /// Keeps these characters, their revealed relations and whoever is at the other end.
+    /// The view of one account or screen: limited to some characters or not, with the public
+    /// notes and those that `user` wrote.
+    fn seen_by(mut self, own: Option<&[i64]>, user: Option<i64>) -> Self {
+        let mut notes = std::mem::take(&mut self.notes);
+        let mut graph = match own { Some(own) => self.for_characters(own), None => self.for_players(&[]) };
+        let visible: HashSet<i64> = graph.entities.iter().map(|e| e.id).collect();
+        for n in &mut notes {
+            n.mine = user.is_some() && n.user == user;
+        }
+        notes.retain(|n| visible.contains(&n.entity) && (n.public || n.mine));
+        graph.notes = notes;
+        graph
+    }
+
+    /// What the players of these characters may see: the characters, their visible relations,
+    /// whoever is at the other end, and entries shown without a relation.
     fn for_characters(self, own: &[i64]) -> Self {
+        let introduced: HashSet<i64> = self.entities.iter().filter(|e| e.introduced).map(|e| e.id).collect();
         let mut graph = self.for_players(own);
         graph.relations.retain(|r| own.contains(&r.from) || own.contains(&r.to));
         let linked: HashSet<i64> = graph.relations.iter().flat_map(|r| [r.from, r.to]).collect();
-        graph.entities.retain(|e| own.contains(&e.id) || linked.contains(&e.id));
+        graph.entities.retain(|e| own.contains(&e.id) || linked.contains(&e.id) || introduced.contains(&e.id));
         graph.drop_unused_categories();
         graph
     }
 
-    /// Drops everything the GM has not revealed. `own` is visible to its own player regardless.
+    /// Drops everything these players may not see. `own` characters are visible to them regardless.
+    /// Without any, only what is meant for everyone stays.
     fn for_players(mut self, own: &[i64]) -> Self {
-        self.entities.retain(|e| e.revealed || own.contains(&e.id));
+        let ids = |keep: fn(&Entity) -> bool| self.entities.iter().filter(|e| keep(e)).map(|e| e.id).collect::<HashSet<i64>>();
+        let characters = ids(|e| e.kind == Kind::Player && e.category.is_none());
+        let introduced = ids(|e| e.introduced);
+        let decided: HashSet<(i64, i64)> = self.relations.iter().filter(|r| r.revealed || r.by_player).map(|r| (r.from, r.to)).collect();
+        self.entities.retain(|e| {
+            let meant_for_them = e.audience.as_ref().is_none_or(|a| a.iter().any(|c| own.contains(c)));
+            own.contains(&e.id) || (e.revealed && meant_for_them)
+        });
         let visible: HashSet<i64> = self.entities.iter().map(|e| e.id).collect();
-        self.relations.retain(|r| r.revealed && visible.contains(&r.from) && visible.contains(&r.to));
+        self.relations.retain(|r| {
+            let mine = own.contains(&r.from);
+            let waits = introduced.contains(&r.from) && characters.contains(&r.to) && !decided.contains(&(r.to, r.from));
+            visible.contains(&r.from) && visible.contains(&r.to) && (r.revealed || (r.by_player && mine)) && (mine || !waits)
+        });
+        // Added back by `seen_by`, which knows who is looking.
+        self.notes.clear();
         // Folder names such as "Secret Cult" are spoilers, and alignment is GM knowledge.
         self.folders.clear();
         for e in &mut self.entities {
             e.revealed = true;
+            e.introduced = false;
+            e.audience = None;
             e.gm_notes.clear();
             e.folder = None;
             e.alignment = None;
         }
         for r in &mut self.relations {
             r.gm_notes.clear();
+            r.by_player &= own.contains(&r.from);
         }
         self.drop_unused_categories();
         self

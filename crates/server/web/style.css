@@ -97,7 +97,7 @@ input[type=radio]{appearance:none;width:34px;height:34px;margin:0;padding:0;bord
 #detail p{white-space:pre-wrap;margin:6px 0;overflow-wrap:anywhere}
 .bond{background:var(--raised);border-radius:18px;padding:11px 15px;margin-bottom:8px}.bond div{display:flex;gap:8px;align-items:center}
 .bond b::before{content:"";display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:7px;background:var(--c)}
-.bond button{padding:2px 12px;font-size:14px;background:var(--panel)}
+.note{background:var(--raised);border-radius:18px;padding:11px 15px;margin-bottom:8px}.note .row{margin-top:0}.note .row+.words{margin:8px 0}.note button{padding:2px 12px;font-size:14px;background:var(--panel)}.words{white-space:pre-wrap;overflow-wrap:anywhere}.row.tight{margin-top:8px}.bond.undecided{background:none;border:1px dashed var(--line);margin-top:12px}.bond button{padding:2px 12px;font-size:14px;background:var(--panel)}
 dialog{width:min(480px,94vw);max-height:90vh;overflow:auto;background:var(--panel);color:var(--ink);border:0;border-radius:28px;padding:28px;box-shadow:var(--shade)}
 dialog::backdrop{background:#0009;backdrop-filter:blur(5px)}
 dialog pre{max-height:38vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;line-height:1.45;background:var(--raised);border-radius:18px;padding:16px}

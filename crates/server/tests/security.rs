@@ -606,7 +606,9 @@ async fn a_linked_player_sees_only_their_characters_and_their_ties() {
     assert_eq!(p.get("/api/characters").await.status, 403);
     assert_eq!(g.send("PUT", &link, Some(json!({"ids": [id["Lich"]]})), &own).await.status, 400, "not a player character");
     let boss = format!("/api/users/{}/characters", id_of(&mut g, "Gm").await);
-    assert_eq!(g.send("PUT", &boss, Some(json!({"ids": [id["Mira"]]})), &own).await.status, 400);
+    assert_eq!(g.send("PUT", &boss, Some(json!({"ids": [id["Mira"]]})), &own).await.status, 200, "the admin can play too");
+    assert!(g.get(&format!("{base}/graph")).await.text().contains("Lich"), "and still sees all as GM");
+    assert_eq!(g.send("PUT", "/api/users/999/characters", Some(json!({"ids": [id["Mira"]]})), &own).await.status, 400);
 
     assert_eq!(g.send("PUT", &link, Some(json!({"ids": [id["Mira"]]})), &own).await.status, 200);
     let r = p.get(&format!("{base}/graph")).await;
@@ -652,4 +654,197 @@ async fn a_new_account_never_inherits_characters() {
     let mut p = player(&mut g, &router).await;
     assert_eq!(id_of(&mut g, "Pia").await, old, "the number is used again");
     assert!(!p.get(&format!("/api/campaigns/{c}/graph")).await.text().contains("Mira"));
+}
+
+#[tokio::test]
+async fn players_set_their_own_feelings_and_nothing_else() {
+    let (_d, s, router) = hosted();
+    let mut g = gm(&s, &router).await;
+    let own = [("x-relations", "1")];
+    let c = g.post("/api/campaigns", json!({"name": "E"})).await.json()["id"].as_i64().unwrap();
+    let base = format!("/api/campaigns/{c}");
+    let mut id = std::collections::HashMap::new();
+    for (name, kind) in [("Mira", "player"), ("Borin", "player"), ("Lich", "enemy")] {
+        id.insert(name, g.post(&format!("{base}/entities"), json!({"name": name, "kind": kind, "revealed": name != "Lich"})).await.json()["id"].as_i64().unwrap());
+    }
+    let (stance, visibility) = (format!("{base}/stance"), format!("{base}/visibility"));
+    let feel = |from: &str, to: &str| json!({"from": id[from], "to": id[to], "attitude": -2, "label": "owes me money", "revealed": false});
+    let mut p = player(&mut g, &router).await;
+    assert_eq!(p.post(&stance, feel("Mira", "Borin")).await.status, 400, "no character linked yet");
+    let link = format!("/api/users/{}/characters", id_of(&mut g, "Pia").await);
+    g.send("PUT", &link, Some(json!({"ids": [id["Mira"]]})), &own).await;
+    assert_eq!(p.post(&stance, feel("Mira", "Borin")).await.status, 400, "cannot see Borin yet");
+    let shown = json!({"ids": [id["Borin"]], "revealed": true, "introduced": true, "audience": [id["Mira"]]});
+    assert_eq!(p.send("PUT", &visibility, Some(shown.clone()), &own).await.status, 403);
+    assert_eq!(g.send("PUT", &visibility, Some(shown), &own).await.status, 200);
+    assert_eq!(p.post(&stance, feel("Mira", "Borin")).await.status, 200);
+    assert!(p.get(&format!("{base}/graph")).await.text().contains("owes me money"));
+    assert!(g.get(&format!("{base}/graph")).await.text().contains("owes me money"), "the GM always sees it");
+    assert!(!g.get(&format!("{base}/graph?player=true")).await.text().contains("owes me money"), "the others do not");
+    for (from, to) in [("Borin", "Mira"), ("Mira", "Lich"), ("Lich", "Mira")] {
+        let r = p.post(&stance, feel(from, to)).await;
+        assert!(r.status == 400 && !r.text().contains("Lich"), "{from} to {to}");
+    }
+    assert_eq!(p.post(&format!("{base}/relations"), feel("Mira", "Borin")).await.status, 403);
+    assert_eq!(p.send("POST", &stance, Some(feel("Mira", "Borin")), &[]).await.status, 403, "cross-site");
+    assert_eq!(Client::new(&router).post(&stance, feel("Mira", "Borin")).await.status, 401);
+    // In a character's player view the GM can answer for the player.
+    assert_eq!(g.post(&stance, feel("Borin", "Mira")).await.status, 400, "Borin cannot see Mira yet");
+    g.send("PUT", &visibility, Some(json!({"ids": [id["Mira"]], "revealed": true, "introduced": true})), &own).await;
+    assert_eq!(g.post(&stance, feel("Borin", "Mira")).await.status, 200);
+    assert_eq!(g.post(&stance, feel("Lich", "Mira")).await.status, 400);
+}
+
+#[tokio::test]
+async fn private_notes_reach_only_their_author_and_the_gm() {
+    let (_d, s, router) = hosted();
+    let mut g = gm(&s, &router).await;
+    let own = [("x-relations", "1")];
+    let c = g.post("/api/campaigns", json!({"name": "E"})).await.json()["id"].as_i64().unwrap();
+    let base = format!("/api/campaigns/{c}");
+    let mut id = std::collections::HashMap::new();
+    for (name, kind) in [("Mira", "player"), ("Voss", "npc"), ("Lich", "enemy")] {
+        id.insert(name, g.post(&format!("{base}/entities"), json!({"name": name, "kind": kind, "revealed": name != "Lich"})).await.json()["id"].as_i64().unwrap());
+    }
+    let mut pia = player(&mut g, &router).await;
+    g.post("/api/users", json!({"name": "Bo", "password": TEMPORARY})).await;
+    let (mut bo, _) = log_in(&router, "Bo", TEMPORARY).await;
+    bo.post("/api/password", json!({"password": PW})).await;
+    let on = |name: &str| format!("{base}/entities/{}/notes", id[name]);
+    let note = pia.post(&on("Voss"), json!({"text": "I stole his ring", "public": false})).await.json()["id"].as_i64().unwrap();
+    let open = pia.post(&on("Voss"), json!({"text": "Runs the harbour", "public": true})).await.json()["id"].as_i64().unwrap();
+    for (to, status) in [("Lich", 400), ("Voss", 400)] {
+        let text = if to == "Voss" { "  " } else { "x" };
+        assert_eq!(pia.post(&on(to), json!({"text": text})).await.status, status, "{to}");
+    }
+    let graph = format!("{base}/graph");
+    let mine = pia.get(&graph).await.json();
+    assert_eq!((mine["notes"].as_array().unwrap().len(), &mine["notes"][0]["mine"]), (2, &json!(true)));
+    let r = bo.get(&graph).await;
+    assert!(r.text().contains("Runs the harbour") && !r.text().contains("ring"));
+    assert_eq!((&r.json()["notes"][0]["author"], &r.json()["notes"][0]["mine"]), (&json!("Pia"), &json!(false)));
+    assert!(g.get(&graph).await.text().contains("ring"));
+    assert!(!g.get(&format!("{graph}?player=true")).await.text().contains("ring"), "safe to share on screen");
+
+    let path = |n: i64| format!("{base}/notes/{n}");
+    let edit = |text: &str, public: bool| Some(json!({"text": text, "public": public}));
+    assert_eq!(bo.send("PUT", &path(open), edit("Hacked", true), &own).await.status, 400);
+    assert_eq!(bo.send("DELETE", &path(open), None, &own).await.status, 400);
+    assert_eq!(g.send("PUT", &path(open), edit("Hacked", true), &own).await.status, 400, "the GM does not rewrite players");
+    assert_eq!(pia.send("PUT", &path(open), edit("Runs the harbour", false), &own).await.status, 200);
+    assert!(!bo.get(&graph).await.text().contains("harbour"), "private now");
+    pia.send("PUT", &path(open), edit("Runs the harbour", true), &own).await;
+
+    // Hiding the entry takes its notes along, even public ones.
+    let voss = |revealed: bool| Some(json!({"ids": [id["Voss"]], "revealed": revealed}));
+    g.send("PUT", &format!("{base}/visibility"), voss(false), &own).await;
+    assert!(!bo.get(&graph).await.text().contains("harbour") && !pia.get(&graph).await.text().contains("ring"));
+    g.send("PUT", &format!("{base}/visibility"), voss(true), &own).await;
+
+    // Campaign files carry notes with the name of their author.
+    let file = g.get(&format!("{base}/export")).await;
+    let copy = g.upload("POST", "/api/campaigns/import-file", &file.body).await.json()["ids"][0].as_i64().unwrap();
+    assert!(g.get(&format!("/api/campaigns/{copy}/graph")).await.text().contains("ring"));
+    assert!(!pia.get(&format!("/api/campaigns/{copy}/graph")).await.text().contains("ring"));
+
+    // A new account with the same number does not get the old one's private notes.
+    let old = id_of(&mut g, "Bo").await;
+    bo.post(&on("Voss"), json!({"text": "Bo's secret"})).await;
+    g.send("DELETE", &format!("/api/users/{old}"), None, &own).await;
+    g.post("/api/users", json!({"name": "Eve", "password": TEMPORARY})).await;
+    assert_eq!(id_of(&mut g, "Eve").await, old);
+    let (mut eve, _) = log_in(&router, "Eve", TEMPORARY).await;
+    eve.post("/api/password", json!({"password": PW})).await;
+    assert!(!eve.get(&graph).await.text().contains("Bo's secret"));
+    assert!(g.get(&graph).await.text().contains("Bo's secret"));
+    assert_eq!(g.send("DELETE", &path(note), None, &own).await.status, 200, "the GM can remove notes");
+}
+
+#[tokio::test]
+async fn the_admin_hands_the_gm_role_to_a_player() {
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/foundry");
+    let d = tempfile::tempdir().unwrap();
+    let state = App::open(d.path(), Mode::Hosted { foundry: Some(fixture.into()), foundry_url: None }).unwrap();
+    let router = app(state.clone());
+    let mut g = gm(&state, &router).await;
+    let own = [("x-relations", "1")];
+    let c = g.post("/api/campaigns", json!({"name": "E"})).await.json()["id"].as_i64().unwrap();
+    let base = format!("/api/campaigns/{c}");
+    let graph = format!("{base}/graph");
+    g.post(&format!("{base}/entities"), json!({"name": "Lich", "kind": "enemy"})).await;
+    let voss = g.post(&format!("{base}/entities"), json!({"name": "Voss", "revealed": true, "gm_notes": "is the lich"})).await.json()["id"].as_i64().unwrap();
+    let mut p = player(&mut g, &router).await;
+    let note = p.post(&format!("{base}/entities/{voss}/notes"), json!({"text": "Pia's secret"})).await.json()["id"].as_i64().unwrap();
+    let (pia, boss) = (id_of(&mut g, "Pia").await, id_of(&mut g, "Gm").await);
+    let role = |id: i64| format!("/api/users/{id}/role");
+    let to = |gm: bool| Some(json!({"gm": gm}));
+    assert_eq!(p.send("PUT", &role(pia), to(true), &own).await.status, 403, "nobody promotes themselves");
+    assert_eq!(g.send("PUT", &role(pia), to(true), &own).await.status, 200);
+
+    // Without two-factor login the role does not count yet.
+    let r = p.get(&graph).await;
+    assert!(!r.text().contains("Lich") && r.json()["gm"] == true);
+    assert_eq!(p.post(&format!("{base}/entities"), json!({"name": "X"})).await.status, 403);
+    let secret = p.post("/api/2fa/enroll", json!({})).await.json()["secret"].as_str().unwrap().to_owned();
+    p.post("/api/2fa/confirm", json!({"code": auth::code_now(&secret).unwrap()})).await;
+    let r = p.get(&graph).await;
+    assert!(r.text().contains("Lich") && r.text().contains("is the lich") && r.json()["notes"][0]["mine"] == true);
+    assert_eq!(p.post(&format!("{base}/entities"), json!({"name": "X"})).await.status, 200);
+    assert_eq!(p.get("/api/foundry/worlds").await.status, 200);
+    assert_eq!(p.post("/api/2fa/disable", json!({"password": PW})).await.status, 403);
+
+    // All GM features, but nothing of the admin.
+    for (method, path, body) in [
+        ("PUT", role(pia), to(true)), ("PUT", role(boss), to(false)), ("DELETE", format!("/api/users/{boss}"), None),
+        ("PUT", format!("/api/users/{boss}/password"), Some(json!({"password": PW}))), ("DELETE", format!("/api/users/{boss}/2fa"), None),
+        ("POST", "/api/users".into(), Some(json!({"name": "Eve", "password": PW}))),
+    ] {
+        assert_eq!(p.send(method, &path, body, &own).await.status, 403, "{method} {path}");
+    }
+    let list = p.get("/api/users").await;
+    assert!(list.status == 200 && !list.text().contains("two_factor") && !list.text().contains("must_change"));
+
+    // The admin steps down: only what players see, but accounts and import stay.
+    assert_eq!(g.send("PUT", &role(boss), to(false), &own).await.status, 200);
+    let r = g.get(&graph).await;
+    assert_eq!(r.json()["gm"], false);
+    for hidden in ["Lich", "is the lich", "Pia's secret"] {
+        assert!(!r.text().contains(hidden), "{hidden}");
+    }
+    assert_eq!(g.get(&format!("{base}/export")).await.status, 403);
+    assert_eq!(g.get(&format!("{graph}?player=true&character={voss}")).await.status, 403);
+    assert_eq!(g.send("DELETE", &format!("{base}/notes/{note}"), None, &own).await.status, 400);
+    assert_eq!(g.post(&format!("{base}/entities"), json!({"name": "X"})).await.status, 403);
+    assert_eq!(g.post("/api/2fa/disable", json!({"password": PW})).await.status, 403);
+    assert_eq!(g.get("/api/users").await.status, 200);
+    assert_eq!(g.post(&format!("{base}/import"), json!({"world": "emberfall"})).await.status, 200);
+    assert!(!g.get(&graph).await.text().contains("Goblin Boss"), "imported entries start hidden");
+    assert_eq!(g.post("/api/campaigns/999/import", json!({"world": "emberfall"})).await.status, 400);
+
+    // And back again.
+    assert_eq!(g.send("PUT", &role(boss), to(true), &own).await.status, 200);
+    assert_eq!(g.send("PUT", &role(pia), to(false), &own).await.status, 200);
+    assert!(g.get(&graph).await.text().contains("Lich") && !p.get(&graph).await.text().contains("Lich"));
+}
+
+#[tokio::test]
+async fn the_gm_from_0_10_becomes_admin_and_stays_gm() {
+    let d = tempfile::tempdir().unwrap();
+    let hosted = || App::open(d.path(), Mode::Hosted { foundry: None, foundry_url: None }).unwrap();
+    let cookie = {
+        let s = hosted();
+        let mut g = gm(&s, &app(s.clone())).await;
+        player(&mut g, &app(s.clone())).await;
+        g.cookie
+    };
+    let old = rusqlite::Connection::open(d.path().join("accounts.sqlite")).unwrap();
+    old.execute_batch("ALTER TABLE users DROP COLUMN game_master").unwrap();
+    drop(old);
+    let s = hosted();
+    let mut g = Client::new(&app(s.clone()));
+    g.cookie = cookie;
+    let users = g.get("/api/users").await.json();
+    let roles: Vec<_> = users.as_array().unwrap().iter().map(|u| (u["name"].as_str().unwrap(), u["admin"] == true, u["gm"] == true)).collect();
+    assert_eq!(roles, [("Gm", true, true), ("Pia", false, false)]);
+    assert_eq!(g.post("/api/campaigns", json!({"name": "E"})).await.status, 200);
 }

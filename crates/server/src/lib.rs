@@ -15,7 +15,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use cognicon_core::foundry;
-use cognicon_core::store::{Anchor, Branch, EntityInput, RelationInput, Store, Viewer};
+use cognicon_core::store::{Anchor, Branch, EntityInput, NoteInput, RelationInput, StanceInput, Store, Viewer, VisibilityInput};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -125,7 +125,7 @@ fn current_user(app: &App, headers: &HeaderMap) -> Result<Option<User>> {
     match &app.mode {
         Mode::Local { token } => Ok(cookie(headers, LOCAL_COOKIE)
             .filter(|c| bool::from(c.as_bytes().ct_eq(token.as_bytes())))
-            .map(|_| User { id: 0, name: "GM".into(), gm: true, two_factor: true, must_change: false })),
+            .map(|_| User { id: 0, name: "GM".into(), admin: true, gm: true, two_factor: true, must_change: false })),
         Mode::Hosted { .. } => cookie(headers, COOKIE).map_or(Ok(None), |t| app.auth.session(&t)),
     }
 }
@@ -134,8 +134,12 @@ fn current_user(app: &App, headers: &HeaderMap) -> Result<Option<User>> {
 struct SignedIn(User);
 /// A signed-in account that may use the app.
 struct Member(User);
-/// A GM with two-factor login switched on.
+/// Someone with the GM role and two-factor login switched on.
 struct Gm;
+/// The admin, with or without the GM role.
+struct Admin;
+/// A GM or the admin: both import from Foundry and link characters.
+struct Manager(User);
 
 impl FromRequestParts<App> for SignedIn {
     type Rejection = Failure;
@@ -166,6 +170,31 @@ impl FromRequestParts<App> for Gm {
             return Err(fail(StatusCode::FORBIDDEN, "switch on two-factor login first"));
         }
         Ok(Gm)
+    }
+}
+
+impl FromRequestParts<App> for Admin {
+    type Rejection = Failure;
+    async fn from_request_parts(parts: &mut Parts, app: &App) -> Result<Self, Failure> {
+        let Manager(user) = Manager::from_request_parts(parts, app).await?;
+        if !user.admin {
+            return Err(fail(StatusCode::FORBIDDEN, "only the admin can do that"));
+        }
+        Ok(Admin)
+    }
+}
+
+impl FromRequestParts<App> for Manager {
+    type Rejection = Failure;
+    async fn from_request_parts(parts: &mut Parts, app: &App) -> Result<Self, Failure> {
+        let Member(user) = Member::from_request_parts(parts, app).await?;
+        if !user.gm && !user.admin {
+            return Err(fail(StatusCode::FORBIDDEN, "only the GM can do that"));
+        }
+        if !user.two_factor {
+            return Err(fail(StatusCode::FORBIDDEN, "switch on two-factor login first"));
+        }
+        Ok(Manager(user))
     }
 }
 
@@ -261,7 +290,7 @@ fn source_url() -> String {
 async fn state(State(app): State<App>, headers: HeaderMap) -> Reply {
     let user = current_user(&app, &headers)?;
     let limited = match &user {
-        Some(u) if !u.gm => app.store.linked_characters(u.id)?.is_some(),
+        Some(u) if viewer(u) == Viewer::Player => app.store.linked_characters(u.id)?.is_some(),
         _ => false,
     };
     Ok(Json(json!({
@@ -345,59 +374,68 @@ async fn change_password(State(app): State<App>, ConnectInfo(from): ConnectInfo<
 }
 
 async fn two_factor_off(State(app): State<App>, ConnectInfo(from): ConnectInfo<SocketAddr>, Member(user): Member, Json(b): Json<Password>) -> Reply {
-    if user.gm {
-        return Err(fail(StatusCode::FORBIDDEN, "the GM account needs two-factor login"));
+    if user.gm || user.admin {
+        return Err(fail(StatusCode::FORBIDDEN, "GM and admin accounts need two-factor login"));
     }
     check_again(&app, from, &user, &b.password).await?;
     app.auth.switch_off_two_factor(user.id)?;
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn reset_password(State(app): State<App>, _: Gm, UrlPath(id): UrlPath<i64>, Json(b): Json<Password>) -> Reply {
+async fn reset_password(State(app): State<App>, _: Admin, UrlPath(id): UrlPath<i64>, Json(b): Json<Password>) -> Reply {
     app.auth.reset_password(id, &b.password).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn reset_two_factor(State(app): State<App>, _: Gm, UrlPath(id): UrlPath<i64>) -> Reply {
+async fn reset_two_factor(State(app): State<App>, _: Admin, UrlPath(id): UrlPath<i64>) -> Reply {
     app.auth.switch_off_two_factor(id)?;
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn users(State(app): State<App>, _: Gm) -> Reply {
+async fn users(State(app): State<App>, Manager(me): Manager) -> Reply {
     let mut all = Vec::new();
     for user in app.auth.users()? {
-        let mut row = json!(user);
+        // A GM links characters and needs no more than this. The rest is for the admin.
+        let mut row = if me.admin { json!(user) } else { json!({ "id": user.id, "name": user.name, "gm": user.gm, "admin": user.admin }) };
         row["characters"] = json!(app.store.linked_characters(user.id)?);
         all.push(row);
     }
     Ok(Json(json!(all)))
 }
 
-async fn characters(State(app): State<App>, _: Gm) -> Reply {
+#[derive(Deserialize)]
+struct Role { gm: bool }
+
+async fn set_role(State(app): State<App>, _: Admin, UrlPath(id): UrlPath<i64>, Json(b): Json<Role>) -> Reply {
+    app.auth.set_gm(id, b.gm)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn characters(State(app): State<App>, _: Manager) -> Reply {
     Ok(Json(json!(app.store.characters()?)))
 }
 
 #[derive(Deserialize)]
 struct Characters { ids: Vec<i64> }
 
-async fn link_characters(State(app): State<App>, _: Gm, UrlPath(id): UrlPath<i64>, Json(b): Json<Characters>) -> Reply {
-    if !app.auth.users()?.iter().any(|u| u.id == id && !u.gm) {
+async fn link_characters(State(app): State<App>, _: Manager, UrlPath(id): UrlPath<i64>, Json(b): Json<Characters>) -> Reply {
+    if !app.auth.users()?.iter().any(|u| u.id == id) {
         return Err(fail(StatusCode::BAD_REQUEST, "player not found"));
     }
     app.store.link_characters(id, &b.ids)?;
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn add_user(State(app): State<App>, _: Gm, Json(b): Json<Credentials>) -> Reply {
+async fn add_user(State(app): State<App>, _: Admin, Json(b): Json<Credentials>) -> Reply {
     let id = app.auth.create_user(&b.name, &b.password, false).await?;
-    // The number of a deleted account can be used again; never take over its characters.
-    app.store.link_characters(id, &[])?;
+    // The number of a deleted account can be used again; never take over its characters or notes.
+    app.store.forget_user(id)?;
     Ok(Json(json!({ "id": id })))
 }
 
-async fn remove_user(State(app): State<App>, _: Gm, UrlPath(id): UrlPath<i64>) -> Reply {
+async fn remove_user(State(app): State<App>, _: Admin, UrlPath(id): UrlPath<i64>) -> Reply {
     app.auth.delete_player(id)?;
-    app.store.link_characters(id, &[])?;
+    app.store.forget_user(id)?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -444,9 +482,16 @@ async fn graph(State(app): State<App>, Member(user): Member, UrlPath(c): UrlPath
         let (graph, own) = app.store.player_graph(c, user.id)?;
         let mut answer = json!(graph);
         answer["own"] = json!(own);
+        // Tells an open page that its role has changed.
+        answer["gm"] = json!(user.gm);
         return Ok(Json(answer));
     }
-    Ok(Json(json!(app.store.graph(c, if q.player { Viewer::Player } else { real })?)))
+    if q.player {
+        return Ok(Json(json!(app.store.graph(c, Viewer::Player)?)));
+    }
+    let mut answer = json!(app.store.gm_graph(c, user.id)?);
+    answer["gm"] = json!(true);
+    Ok(Json(answer))
 }
 
 #[derive(Deserialize)]
@@ -532,6 +577,41 @@ async fn set_relation(State(app): State<App>, _: Gm, UrlPath(c): UrlPath<i64>, J
     Ok(Json(json!({ "ok": true })))
 }
 
+async fn set_visibility(State(app): State<App>, _: Gm, UrlPath(c): UrlPath<i64>, Json(b): Json<VisibilityInput>) -> Reply {
+    app.store.set_visibility(c, &b)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Players decide for their own characters. The GM can do it in the player view of a character.
+async fn set_stance(State(app): State<App>, Member(user): Member, UrlPath(c): UrlPath<i64>, Json(b): Json<StanceInput>) -> Reply {
+    let own = if viewer(&user) == Viewer::Gm {
+        app.store.character_graph(c, b.from)?;
+        vec![b.from]
+    } else {
+        app.store.player_graph(c, user.id)?.1.unwrap_or_default()
+    };
+    app.store.set_stance(c, &own, &b)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Notes belong to accounts, which only the hosted version has.
+async fn add_note(State(app): State<App>, Member(user): Member, UrlPath((c, id)): UrlPath<(i64, i64)>, Json(b): Json<NoteInput>) -> Reply {
+    if matches!(app.mode, Mode::Local { .. }) || user.gm {
+        return Err(fail(StatusCode::NOT_FOUND, "not found"));
+    }
+    Ok(Json(json!({ "id": app.store.add_note(c, id, user.id, &user.name, &b)? })))
+}
+
+async fn edit_note(State(app): State<App>, Member(user): Member, UrlPath((c, id)): UrlPath<(i64, i64)>, Json(b): Json<NoteInput>) -> Reply {
+    app.store.edit_note(c, id, user.id, &b)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn remove_note(State(app): State<App>, Member(user): Member, UrlPath((c, id)): UrlPath<(i64, i64)>) -> Reply {
+    app.store.delete_note(c, id, (viewer(&user) != Viewer::Gm).then_some(user.id))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
 async fn remove_relation(State(app): State<App>, _: Gm, UrlPath((c, id)): UrlPath<(i64, i64)>) -> Reply {
     app.store.delete_relation(c, id)?;
     Ok(Json(json!({ "ok": true })))
@@ -598,13 +678,22 @@ fn foundry_root(app: &App, asked: Option<PathBuf>) -> Reply<PathBuf> {
     .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "no Foundry folder is set"))
 }
 
-async fn worlds(State(app): State<App>, _: Gm, Query(q): Query<FolderQuery>) -> Reply {
+/// The admin keeps the import without the GM role, but only for campaigns they can see.
+fn may_import_into(app: &App, user: &User, campaign: i64) -> Result<(), Failure> {
+    if viewer(user) == Viewer::Gm || app.store.player_campaigns(user.id)?.iter().any(|c| c.id == campaign) {
+        return Ok(());
+    }
+    Err(fail(StatusCode::BAD_REQUEST, "that campaign does not exist"))
+}
+
+async fn worlds(State(app): State<App>, _: Manager, Query(q): Query<FolderQuery>) -> Reply {
     let root = foundry_root(&app, q.path)?;
     let found = tokio::task::spawn_blocking(move || foundry::list_worlds(&root)).await.map_err(anyhow::Error::from)??;
     Ok(Json(json!(found)))
 }
 
-async fn import(State(app): State<App>, _: Gm, UrlPath(c): UrlPath<i64>, Json(b): Json<Import>) -> Reply {
+async fn import(State(app): State<App>, Manager(user): Manager, UrlPath(c): UrlPath<i64>, Json(b): Json<Import>) -> Reply {
+    may_import_into(&app, &user, c)?;
     let root = foundry_root(&app, b.path)?;
     let result = tokio::task::spawn_blocking(move || -> Result<Value> {
         let mut world = foundry::read_world(&root, &b.world)?;
@@ -670,7 +759,8 @@ fn preview(app: &App, campaign: i64, world: &foundry::WorldData) -> Result<Value
     Ok(json!({ "folders": world.folders, "entities": entities }))
 }
 
-async fn preview_folder(State(app): State<App>, _: Gm, UrlPath(c): UrlPath<i64>, Json(b): Json<Import>) -> Reply {
+async fn preview_folder(State(app): State<App>, Manager(user): Manager, UrlPath(c): UrlPath<i64>, Json(b): Json<Import>) -> Reply {
+    may_import_into(&app, &user, c)?;
     let root = foundry_root(&app, b.path)?;
     let found = tokio::task::spawn_blocking(move || preview(&app, c, &foundry::read_world(&root, &b.world)?));
     Ok(Json(found.await.map_err(anyhow::Error::from)??))
@@ -685,7 +775,8 @@ fn live_address(app: &App, asked: Option<String>) -> Reply<String> {
     .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "no Foundry address is set"))
 }
 
-async fn preview_live(State(app): State<App>, _: Gm, UrlPath(c): UrlPath<i64>, Json(b): Json<LiveImport>) -> Reply {
+async fn preview_live(State(app): State<App>, Manager(user): Manager, UrlPath(c): UrlPath<i64>, Json(b): Json<LiveImport>) -> Reply {
+    may_import_into(&app, &user, c)?;
     let url = live_address(&app, b.url)?;
     let world = live::Live::login(&url, &b.user, &b.password).await?.world().await?;
     Ok(Json(preview(&app, c, &world)?))
@@ -747,7 +838,8 @@ async fn remove_folder(State(app): State<App>, _: Gm, UrlPath((c, id)): UrlPath<
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn import_live(State(app): State<App>, _: Gm, UrlPath(c): UrlPath<i64>, Json(b): Json<LiveImport>) -> Reply {
+async fn import_live(State(app): State<App>, Manager(user): Manager, UrlPath(c): UrlPath<i64>, Json(b): Json<LiveImport>) -> Reply {
+    may_import_into(&app, &user, c)?;
     let url = live_address(&app, b.url)?;
     let live = live::Live::login(&url, &b.user, &b.password).await?;
     let mut world = live.world().await?;
@@ -794,6 +886,7 @@ pub fn app(state: App) -> Router {
         .route("/api/users", get(users).post(add_user))
         .route("/api/users/{id}", delete(remove_user))
         .route("/api/users/{id}/password", put(reset_password))
+        .route("/api/users/{id}/role", put(set_role))
         .route("/api/users/{id}/characters", put(link_characters))
         .route("/api/characters", get(characters))
         .route("/api/users/{id}/2fa", delete(reset_two_factor))
@@ -822,6 +915,10 @@ pub fn app(state: App) -> Router {
         .route("/api/campaigns/{c}/entities/{id}/position", put(move_entity))
         .route("/api/campaigns/{c}/entities/{id}/image", get(image).put(upload_image))
         .route("/api/campaigns/{c}/relations", post(set_relation))
+        .route("/api/campaigns/{c}/entities/{id}/notes", post(add_note))
+        .route("/api/campaigns/{c}/notes/{id}", put(edit_note).delete(remove_note))
+        .route("/api/campaigns/{c}/stance", post(set_stance))
+        .route("/api/campaigns/{c}/visibility", put(set_visibility))
         .route("/api/campaigns/{c}/relations/{id}", delete(remove_relation))
         .route("/api/foundry/worlds", get(worlds))
         .layer(DefaultBodyLimit::max(MAX_IMAGE))

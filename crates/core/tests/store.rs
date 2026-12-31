@@ -219,7 +219,7 @@ fn damaged_campaign_files_change_nothing() {
     let mut newer = good.clone();
     newer.version = 99;
     let mut dangling = good.clone();
-    dangling.relations.push(ExportedRelation { from: 1, to: 999, attitude: 1, label: "x".into(), gm_notes: String::new(), revealed: false });
+    dangling.relations.push(ExportedRelation { from: 1, to: 999, attitude: 1, label: "x".into(), gm_notes: String::new(), revealed: false, by_player: false });
     for bad in [circle, newer, dangling] {
         assert!(s.import_campaign(&bad).is_err());
     }
@@ -604,4 +604,135 @@ fn opens_campaigns_from_version_0_7_and_keeps_a_backup() {
     s.rename_folder(1, 1, "City").unwrap();
     assert_eq!(tree(&s, 1), "City[]");
     assert!(dir.path().join("campaigns-before-0.8.sqlite").exists());
+}
+
+#[test]
+fn opens_campaigns_from_version_0_10_and_keeps_a_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("campaigns.sqlite");
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.execute_batch(include_str!("fixtures/schema-0.10.sql")).unwrap();
+    old.execute_batch("INSERT INTO campaigns VALUES(1,'Old'); INSERT INTO entities(campaign,name,kind,revealed) VALUES(1,'Mira','player',1),(1,'Voss','npc',1);
+        INSERT INTO relations(campaign,source,target,attitude,label,revealed) VALUES(1,2,1,-1,'wary',1);").unwrap();
+    drop(old);
+    let s = Store::open(&path).unwrap();
+    let g = s.character_graph(1, 1).unwrap();
+    assert_eq!((g.entities.len(), g.relations.len()), (2, 1), "nothing changes for old campaigns");
+    assert!(dir.path().join("campaigns-before-0.11.sqlite").exists());
+}
+
+struct Table { s: Store, c: i64, mira: i64, borin: i64, voss: i64 }
+
+/// Two player characters and an NPC, all revealed, without relations.
+fn table() -> Table {
+    let s = Store::in_memory().unwrap();
+    let c = s.create_campaign("E").unwrap();
+    let add = |n: &str, k| s.create_entity(c, &EntityInput { revealed: true, ..new(n, k) }).unwrap();
+    let (mira, borin, voss) = (add("Mira", Kind::Player), add("Borin", Kind::Player), add("Voss", Kind::Npc));
+    Table { s, c, mira, borin, voss }
+}
+
+impl Table {
+    /// Names and "from>to:attitude" lines in the view of a character, or of the whole party.
+    fn view(&self, character: Option<i64>) -> String {
+        let g = match character { Some(id) => self.s.character_graph(self.c, id), None => self.s.graph(self.c, Viewer::Player) }.unwrap();
+        let name = |id: i64| g.entities.iter().find(|e| e.id == id).unwrap().name.clone();
+        let mut lines: Vec<_> = g.relations.iter().map(|r| format!("{}>{}:{}", name(r.from), name(r.to), r.attitude)).collect();
+        lines.sort();
+        let mut names: Vec<_> = g.entities.iter().map(|e| e.name.clone()).collect();
+        names.sort();
+        format!("{} | {}", names.join(","), lines.join(","))
+    }
+    fn show(&self, id: i64, introduced: bool, audience: Option<Vec<i64>>) {
+        self.s.set_visibility(self.c, &VisibilityInput { ids: vec![id], revealed: true, introduced, audience }).unwrap();
+    }
+    fn stance(&self, from: i64, to: i64, attitude: i64, revealed: bool) {
+        self.s.set_stance(self.c, &[from], &StanceInput { from, to, attitude, revealed, ..Default::default() }).unwrap();
+    }
+}
+
+#[test]
+fn an_introduced_entry_shows_its_feelings_only_after_the_player_decides() {
+    let t = table();
+    let voss_sees = |to, revealed| t.s.set_relation(t.c, &RelationInput { revealed, ..relation(t.voss, to, -2, "") }).unwrap();
+    voss_sees(t.borin, false);
+    assert_eq!(t.view(Some(t.mira)), "Mira | ");
+    t.show(t.voss, true, None);
+    assert_eq!(t.view(Some(t.mira)), "Mira,Voss | ");
+    voss_sees(t.mira, true);
+    assert_eq!(t.view(Some(t.mira)), "Mira,Voss | ", "waits for the player");
+    assert_eq!(t.view(None), "Borin,Mira,Voss | ", "also in the view everyone shares");
+    t.stance(t.mira, t.voss, 1, false);
+    assert_eq!(t.view(Some(t.mira)), "Mira,Voss | Mira>Voss:1,Voss>Mira:-2");
+    // Not switched on by the GM: it stays hidden even after deciding.
+    t.stance(t.borin, t.voss, 0, false);
+    assert_eq!(t.view(Some(t.borin)), "Borin,Voss | Borin>Voss:0");
+}
+
+#[test]
+fn players_choose_whether_others_see_their_feelings() {
+    let t = table();
+    t.show(t.mira, true, None);
+    t.show(t.borin, true, None);
+    t.stance(t.mira, t.borin, -1, false);
+    assert_eq!(t.view(Some(t.mira)), "Borin,Mira | Mira>Borin:-1");
+    t.stance(t.borin, t.mira, 2, true);
+    assert_eq!(t.view(Some(t.borin)), "Borin,Mira | Borin>Mira:2", "Mira keeps hers private");
+    assert_eq!(t.view(Some(t.mira)), "Borin,Mira | Borin>Mira:2,Mira>Borin:-1");
+    t.stance(t.mira, t.borin, -1, true);
+    assert_eq!(t.view(Some(t.borin)), "Borin,Mira | Borin>Mira:2,Mira>Borin:-1");
+    let gm = t.s.graph(t.c, Viewer::Gm).unwrap();
+    assert!(gm.relations.len() == 2 && gm.relations.iter().all(|r| r.by_player), "the GM sees both");
+}
+
+#[test]
+fn an_audience_limits_who_sees_an_entry() {
+    let t = table();
+    t.show(t.voss, true, Some(vec![t.mira]));
+    assert_eq!((t.view(Some(t.mira)), t.view(Some(t.borin)), t.view(None)), ("Mira,Voss | ".into(), "Borin | ".into(), "Borin,Mira | ".into()));
+    // A relation does not get around it, and nothing tells who else is in the audience.
+    t.s.set_relation(t.c, &RelationInput { revealed: true, ..relation(t.voss, t.borin, 1, "") }).unwrap();
+    assert_eq!(t.view(Some(t.borin)), "Borin | ");
+    let seen = serde_json::to_string(&t.s.character_graph(t.c, t.mira).unwrap()).unwrap();
+    assert!(!seen.contains("\"introduced\":true") && seen.contains("\"audience\":null"));
+    assert!(t.s.set_visibility(t.c, &VisibilityInput { ids: vec![t.mira], audience: Some(vec![t.voss]), ..Default::default() }).is_err());
+    // Editing the entry keeps the audience, and so does a campaign file.
+    t.s.update_entity(t.c, t.voss, &EntityInput { revealed: true, ..new("Lord Voss", Kind::Npc) }).unwrap();
+    assert_eq!(t.view(Some(t.borin)), "Borin | ");
+    t.stance(t.mira, t.voss, 3, false);
+    let file = t.s.export(t.c).unwrap();
+    assert_eq!(file.version, 2, "older versions must refuse it");
+    let copy = copy_of(&t);
+    let id = |n: &str| copy.s.graph(copy.c, Viewer::Gm).unwrap().entities.iter().find(|e| e.name == n).unwrap().id;
+    assert_eq!((copy.view(Some(id("Mira"))), copy.view(Some(id("Borin")))), ("Lord Voss,Mira | Mira>Lord Voss:3".into(), "Borin | ".into()));
+    // Without its audience the entry must not open up to everyone.
+    copy.s.delete_entity(copy.c, id("Mira")).unwrap();
+    assert_eq!(copy.view(None), "Borin | ");
+}
+
+fn copy_of(t: &Table) -> Table {
+    let s = Store::in_memory().unwrap();
+    let c = s.import_campaign(&t.s.export(t.c).unwrap()).unwrap();
+    Table { s, c, mira: 0, borin: 0, voss: 0 }
+}
+
+#[test]
+fn players_can_only_speak_for_their_own_characters() {
+    let t = table();
+    t.show(t.borin, true, None);
+    let lich = t.s.create_entity(t.c, &new("Lich", Kind::Enemy)).unwrap();
+    let say = |own: &[i64], from, to, attitude| t.s.set_stance(t.c, own, &StanceInput { from, to, attitude, ..Default::default() });
+    assert!(say(&[t.mira], t.borin, t.mira, 1).is_err(), "someone else's character");
+    assert!(say(&[], t.mira, t.borin, 1).is_err());
+    assert!(say(&[t.mira], t.mira, t.mira, 1).is_err());
+    assert!(say(&[t.mira], t.mira, t.borin, 9).is_err());
+    let hidden = say(&[t.mira], t.mira, lich, 1).unwrap_err().to_string();
+    assert_eq!(hidden, say(&[t.mira], t.mira, 9999, 1).unwrap_err().to_string(), "no hint that it exists");
+    // What the GM had set in secret is not lost.
+    t.s.set_relation(t.c, &RelationInput { gm_notes: "curse".into(), ..relation(t.mira, t.borin, 3, "charmed") }).unwrap();
+    assert_eq!(t.view(Some(t.mira)), "Borin,Mira | ");
+    say(&[t.mira], t.mira, t.borin, -1).unwrap();
+    say(&[t.mira], t.mira, t.borin, -2).unwrap();
+    let r = t.s.graph(t.c, Viewer::Gm).unwrap().relations.remove(0);
+    assert_eq!((r.attitude, r.gm_notes.as_str()), (-2, "curse\n\u{21a9} 3 charmed"));
 }

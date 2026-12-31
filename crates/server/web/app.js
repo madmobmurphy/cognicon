@@ -79,6 +79,7 @@ const SERVER_SAYS = [
   msg("choose a password different from the current one"),
   msg("choose a player character"),
   msg("choose at least one campaign"),
+  msg("choose one of your own characters"),
   msg("choose player characters only"),
   msg("choose your own password first"),
   msg("copying {name}"),
@@ -97,6 +98,7 @@ const SERVER_SAYS = [
   msg("not found"),
   msg("not found in this campaign"),
   msg("only the GM can do that"),
+  msg("only the admin can do that"),
   msg("opening the {name} database"),
   msg("player not found"),
   msg("please log in"),
@@ -113,11 +115,13 @@ const SERVER_SAYS = [
   msg("that name is too long"),
   msg("that place no longer exists"),
   msg("that setup code is not valid"),
-  msg("the GM account needs two-factor login"),
+  msg("that text is too long"),
+  msg("GM and admin accounts need two-factor login"),
   msg("the address must start with http:// or https://"),
   msg("the current password is wrong"),
   msg("the folder tree is broken"),
   msg("the name must be 1 to 40 characters, without a colon"),
+  msg("the note is empty"),
   msg("the password must be at least 12 characters"),
   msg("the upload was interrupted"),
   msg("there is already a category with that name"),
@@ -315,7 +319,7 @@ async function twoFactorSteps() {
 
 async function twoFactorGate() {
   const { content, confirm } = await twoFactorSteps();
-  gate(tr("Protect the GM account"), content, tr("Switch on two-factor login"), async () => { await confirm(); start(); });
+  gate(tr("Protect your account"), content, tr("Switch on two-factor login"), async () => { await confirm(); start(); });
 }
 
 /* ---------- accounts ---------- */
@@ -327,7 +331,7 @@ function accountSection() {
   return h("section", {}, h("h3", {}, tr("My account")), h("p", {}, h("b", {}, me.name)),
     h("p", { className: "soft" }, me.two_factor ? tr("Two-factor login is on.") : tr("Two-factor login asks for a code from your phone as well as your password.")),
     h("div", { className: "row" }, button(tr("Change password"), changePasswordDialog),
-      !me.two_factor ? button(tr("Switch on two-factor login"), twoFactorDialog) : !me.gm && button(tr("Switch off two-factor login"), twoFactorOffDialog)));
+      !me.two_factor ? button(tr("Switch on two-factor login"), twoFactorDialog) : !me.gm && !me.admin && button(tr("Switch off two-factor login"), twoFactorOffDialog)));
 }
 
 function changePasswordDialog() {
@@ -357,18 +361,38 @@ function twoFactorOffDialog() {
   });
 }
 
+/** Accounts for the admin. A GM without that right only links characters to players. */
 async function playersDialog() {
-  const players = (await api("GET", "/users")).filter((u) => !u.gm);
+  const users = (await api("GET", "/users")).filter((u) => me.admin || (!u.gm && !u.admin)).sort((a, b) => b.admin - a.admin);
   const button = (text, className, onclick) => h("button", { type: "button", className, onclick }, text);
+  const sees = (u) => u.gm ? (u.two_factor ? tr("Sees everything") : tr("Becomes GM after switching on two-factor login"))
+    : !u.characters ? tr("Sees everything you have revealed") : u.characters.length ? tr("Sees: {names}", { names: u.characters.map((c) => c.name).join(", ") }) : tr("Sees nothing: the linked characters are gone");
   const row = (u) => h("div", { className: "account" },
-    h("div", { className: "row" }, h("b", {}, u.name), u.two_factor && h("span", { className: "badge gold" }, tr("Two-factor on")), u.must_change && h("span", { className: "badge" }, tr("Temporary password"))),
-    h("p", { className: "soft" }, !u.characters ? tr("Sees everything you have revealed") : u.characters.length ? tr("Sees: {names}", { names: u.characters.map((c) => c.name).join(", ") }) : tr("Sees nothing: the linked characters are gone")),
-    h("div", { className: "row" }, button(tr("Link characters"), "quiet", act(() => linkDialog(u))), button(tr("Reset password"), "quiet", () => resetPasswordDialog(u)),
-      u.two_factor && button(tr("Switch off two-factor login"), "quiet", () => resetTwoFactorDialog(u)),
-      button(tr("Delete…"), "danger", () => removePlayerDialog(u))));
+    h("div", { className: "row" }, h("b", {}, u.name), u.admin && h("span", { className: "badge gold" }, tr("Admin")), u.gm && h("span", { className: "badge gold" }, tr("GM")),
+      u.two_factor && h("span", { className: "badge" }, tr("Two-factor on")), u.must_change && h("span", { className: "badge" }, tr("Temporary password"))),
+    h("p", { className: "soft" }, sees(u)),
+    h("div", { className: "row" }, !u.gm && button(tr("Link characters"), "quiet", act(() => linkDialog(u))),
+      me.admin && button(roleText(u), "quiet", () => roleDialog(u)),
+      me.admin && !u.admin && [button(tr("Reset password"), "quiet", () => resetPasswordDialog(u)),
+        u.two_factor && button(tr("Switch off two-factor login"), "quiet", () => resetTwoFactorDialog(u)),
+        button(tr("Delete…"), "danger", () => removePlayerDialog(u))]));
   dialog(tr("Player accounts"), [h("p", { className: "soft" }, tr("Players log in with their own name and password and see only what you reveal.")),
-    players.length ? players.map(row) : h("p", {}, tr("No players yet.")),
-    h("div", { className: "row" }, button(tr("Add player"), "green", addPlayerDialog))], null, null, true);
+    users.length ? users.map(row) : h("p", {}, tr("No players yet.")),
+    me.admin && h("div", { className: "row" }, button(tr("Add player"), "green", addPlayerDialog))], null, null, true);
+}
+
+const roleText = (u) => u.admin ? (u.gm ? tr("Give up GM role") : tr("Take GM role")) : u.gm ? tr("Remove GM role") : tr("Make GM");
+
+/** The admin gives the GM role to someone or takes it, also for their own account. */
+function roleDialog(u) {
+  const text = u.admin
+    ? (u.gm ? tr("You then see only what players see. You keep the accounts and the Foundry import, and can take the GM role back at any time.") : tr("You then see everything again, including hidden entries, GM notes and private player notes."))
+    : u.gm ? tr("{name} then sees only what players see.", { name: u.name }) : tr("{name} then sees and edits everything, including hidden entries, GM notes and private player notes, and can import from Foundry. Only you manage the accounts.", { name: u.name });
+  dialog(roleText(u), [h("p", {}, h("b", {}, u.name)), h("p", {}, text)], roleText(u), async () => {
+    await api("PUT", `/users/${u.id}/role`, { gm: !u.gm });
+    if (u.admin) await start();
+    return backTo(playersDialog, tr("The GM role is changed."));
+  });
 }
 
 /** Limits a player to their own characters. One player can have several, such as a second form. */
@@ -826,12 +850,12 @@ function entryMenu(e, at) {
   const off = mine.off.includes(e.id);
   if (me.gm && marked.size > 1 && marked.has(e.id)) {
     const list = graph.entities.filter((x) => marked.has(x.id)), ids = list.map((x) => x.id);
-    return showMenu(at, [toggle(ids, !off, off ? trn(list.length, "Show {n} entry on my map", "Show {n} entries on my map") : trn(list.length, "Hide {n} entry on my map", "Hide {n} entries on my map")), [trn(list.length, "Delete {n} entry…", "Delete {n} entries…"), () => removeManyDialog(list), true]]);
+    return showMenu(at, [[tr("Show to players…"), () => visibilityDialog(list)], toggle(ids, !off, off ? trn(list.length, "Show {n} entry on my map", "Show {n} entries on my map") : trn(list.length, "Hide {n} entry on my map", "Hide {n} entries on my map")), [trn(list.length, "Delete {n} entry…", "Delete {n} entries…"), () => removeManyDialog(list), true]]);
   }
   const own = toggle([e.id], !off, off ? tr("Show on my map") : tr("Hide on my map"));
-  if (!me.gm) return showMenu(at, [own]);
+  if (!me.gm) return showMenu(at, [...ownCharacters().filter((c) => c !== e.id).map((c) => [tr("How {name} sees {other}", { name: entity(c).name, other: e.name }) + "…", () => stanceDialog(c, e.id)]), own]);
   select(e.id);
-  showMenu(at, [[tr("Edit…"), () => entityDialog(e)], [tr("Add relation…"), () => relationDialog({ from: e.id })],
+  showMenu(at, [[tr("Edit…"), () => entityDialog(e)], [tr("Add relation…"), () => relationDialog({ from: e.id })], [tr("Show to players…"), () => visibilityDialog([e])],
     isPlayer(e) && [tr("Player view…"), () => playerViewDialog(e.id)], own, [tr("Delete…"), () => removeDialog(e), true]]);
 }
 
@@ -983,12 +1007,20 @@ const entity = (id) => graph.entities.find((e) => e.id === id);
 const blockers = (r) => [entity(r.from), entity(r.to)].filter((e) => e && !e.revealed);
 const hiddenNames = (list) => listed(list.map((e) => e.name));
 
+/** One line for the GM on who sees an entry. */
+function visibleTo(e) {
+  if (!e.revealed) return tr("Hidden from players.");
+  const names = e.audience?.map((id) => entity(id)?.name).filter(Boolean);
+  return [!names ? tr("Players can see this entry.") : names.length ? tr("Visible to: {names}.", { names: listed(names) }) : tr("Visible to nobody, because the chosen characters are gone."),
+    e.introduced && tr("Also shown without a relation.")].filter(Boolean).join(" ");
+}
+
 function select(id) {
   selected = id;
   marked.clear();
   if (id) marked.add(id);
   paintMarks();
-  const e = id && entity(id), panel = $("#detail");
+  const e = id && entity(id), panel = $("#detail"), speaks = me.gm ? [] : ownCharacters();
   cy?.batch(() => {
     cy.elements().removeClass("faded").unselect();
     const node = cy.$id("e" + id);
@@ -1001,8 +1033,10 @@ function select(id) {
     tint(panel, category(e));
     const bond = (r, other, mine) => {
       const row = h("div", { className: "bond" }, h("div", {}, h("span", { className: "grow" }, entity(other)?.name || ""),
-        me.gm && h("button", { className: "quiet", onclick: () => relationDialog(r) }, tr("Edit"))),
-        h("b", {}, tr(FEELINGS[r.attitude])), r.label ? `: ${r.label}` : "", me.gm && !r.revealed && h("span", { className: "soft" }, " " + tr("(hidden from players)")),
+        me.gm ? h("button", { className: "quiet", onclick: () => relationDialog(r) }, tr("Edit")) : speaks.includes(r.from) && h("button", { className: "quiet", onclick: () => stanceDialog(r.from, r.to) }, tr("Edit"))),
+        h("b", {}, tr(FEELINGS[r.attitude])), r.label ? `: ${r.label}` : "",
+        me.gm && r.by_player && h("span", { className: "soft" }, " " + tr("(chosen by the player)")),
+        !r.revealed && h("span", { className: "soft" }, " " + (r.by_player ? tr("(hidden from other players)") : tr("(hidden from players)"))),
         me.gm && r.revealed && blockers(r).length > 0 && h("p", { className: "soft" }, tr("Players cannot see this yet, because these are hidden: {names}.", { names: hiddenNames(blockers(r)) })),
         me.gm && r.gm_notes && h("p", { className: "soft" }, r.gm_notes));
       row.style.setProperty("--c", COLORS[r.attitude]);
@@ -1015,11 +1049,16 @@ function select(id) {
       me.gm && kindPicker(e),
       me.gm && folderPicker(e),
       h("p", { className: "soft" }, [!me.gm && typeName(e), e.alignment].filter(Boolean).join(", ")),
-      me.gm && h("p", { className: "soft" }, e.revealed ? tr("Players can see this entry.") : tr("Hidden from players.")),
+      me.gm && h("p", { className: "soft" }, visibleTo(e)),
+      me.gm && h("div", { className: "row tight" }, h("button", { className: "quiet", onclick: () => visibilityDialog([e]) }, tr("Show to players…"))),
       e.description && h("p", {}, e.description),
+      ...speaks.filter((own) => own !== id && !graph.relations.some((r) => r.from === own && r.to === id)).map((own) =>
+        h("div", { className: "bond undecided" }, h("div", {}, h("span", { className: "grow" }, tr("How {name} sees {other}", { name: entity(own).name, other: e.name })), h("button", { onclick: () => stanceDialog(own, id) }, tr("Decide"))),
+          h("span", { className: "soft" }, tr("Not decided yet")))),
       me.gm && e.gm_notes && h("h3", {}, tr("GM notes")), me.gm && e.gm_notes && h("p", {}, e.gm_notes),
       h("h3", {}, tr("How {name} sees others", { name: e.name })), ...(out.length ? out.map((r) => bond(r, r.to)) : [h("p", { className: "soft" }, tr("No opinions recorded."))]),
       h("h3", {}, tr("How others see {name}", { name: e.name })), ...(into.length ? into.map((r) => bond(r, r.from)) : [h("p", { className: "soft" }, tr("No opinions recorded."))]),
+      ...notesSection(e),
       me.gm && h("div", { className: "row" }, h("button", { onclick: () => relationDialog({ from: id }) }, tr("Add relation")),
         h("button", { className: "quiet", onclick: () => entityDialog(e) }, tr("Edit")),
         isPlayer(e) && h("button", { className: "quiet", onclick: () => playerViewDialog(e.id) }, tr("Player view"))),
@@ -1132,15 +1171,86 @@ function removeDialog(e) {
   });
 }
 
+/** A slider from hatred to devotion with the matching word. */
+function feeling(value) {
+  const word = h("b", {}), slider = h("input", { type: "range", min: -3, max: 3, step: 1, value });
+  const show = () => { word.textContent = tr(FEELINGS[slider.value]); word.style.color = COLORS[slider.value]; };
+  slider.oninput = show;
+  show();
+  return { slider, row: field(h("span", {}, tr("As:"), " ", word), slider) };
+}
+
+/** A player decides how one of their own characters sees someone. */
+function stanceDialog(from, to) {
+  const now = graph.relations.find((r) => r.from === from && r.to === to), { slider, row } = feeling(now?.attitude ?? 0);
+  const label = h("input", { value: now?.label || "", placeholder: tr("owes a life debt"), maxLength: 120 });
+  const [open, openRow] = check(tr("Other players can see this"), now?.revealed || false);
+  dialog(tr("How {name} sees {other}", { name: entity(from).name, other: entity(to).name }), [row, field(tr("In a few words"), label), openRow, h("p", { className: "soft" }, tr("Your GM can always see this."))], tr("Save"), async () => {
+    await api("POST", `/campaigns/${campaign}/stance`, { from, to, attitude: +slider.value, label: label.value, revealed: open.checked });
+    await load();
+    select(to);
+  });
+}
+
+/** A player writes about an entry, for themselves and the GM or for everyone. */
+function noteDialog(e, note) {
+  const text = h("textarea", { value: note?.text || "", required: true, maxLength: 4000, rows: 6 });
+  const [open, openRow] = check(tr("Other players can see this"), note?.public || false);
+  dialog(note ? tr("Edit note") : tr("Add note"), [field(tr("Note on {name}", { name: e.name }), text), openRow, h("p", { className: "soft" }, tr("Your GM can always see this."))], tr("Save"), async () => {
+    const body = { text: text.value, public: open.checked };
+    if (note) await api("PUT", `/campaigns/${campaign}/notes/${note.id}`, body);
+    else await api("POST", `/campaigns/${campaign}/entities/${e.id}/notes`, body);
+    await load();
+  });
+}
+
+function removeNoteDialog(note) {
+  dialog(tr("Delete note"), h("p", { className: "words" }, note.text), tr("Delete"), async () => {
+    await api("DELETE", `/campaigns/${campaign}/notes/${note.id}`);
+    await load();
+  });
+}
+
+function notesSection(e) {
+  const list = (graph.notes || []).filter((n) => n.entity === e.id), writes = !local && !shared && !me.gm;
+  if (!list.length && !writes) return [];
+  const button = (text, className, onclick) => h("button", { type: "button", className, onclick }, text);
+  return [h("h3", {}, tr("Player notes")), ...list.map((n) => h("div", { className: "note" },
+    h("div", { className: "row" }, h("span", { className: "badge gold" }, n.author), !n.public && h("span", { className: "badge" }, tr("Private"))),
+    h("p", { className: "words" }, n.text),
+    (n.mine || me.gm) && h("div", { className: "row" }, n.mine && button(tr("Edit"), "quiet", () => noteDialog(e, n)), button(tr("Delete…"), "quiet", () => removeNoteDialog(n))))),
+    writes && h("div", { className: "row" }, button(tr("Add note"), "green", () => noteDialog(e)))];
+}
+
+/** Who may see these entries, and whether they show up before there is a relation. */
+function visibilityDialog(list) {
+  const all = (test) => list.every(test), one = list.length === 1 ? list[0] : null;
+  const [revealed, revealedRow] = check(tr("Show to players"), all((e) => e.revealed));
+  const [introduced, introducedRow] = check(tr("Also show it before there is a relation"), all((e) => e.introduced));
+  const who = h("select", {}, h("option", { value: "" }, tr("Everyone")), h("option", { value: "some" }, tr("Only these characters")));
+  const chosen = new Set(list[0].audience);
+  const boxes = graph.entities.filter(isPlayer).map((e) => ({ e, box: h("input", { type: "checkbox", checked: chosen.has(e.id) }) }));
+  const picks = h("div", { className: "pick short" }, boxes.map(({ e, box }) => h("label", { className: "leaf" }, box, h("span", { className: "grow" }, e.name))));
+  who.value = list.some((e) => e.audience) ? "some" : "";
+  const note = h("p", { className: "soft" }, boxes.length ? tr("The view of the whole party and players without a linked character then do not show it.") : tr("There are no player characters yet. Add an asset of the type Player first."));
+  const more = h("div", {}, introducedRow, h("p", { className: "soft" }, tr("Players then decide how their character feels about it. Only after that do they see how it feels about them, if you switched that relation on for players.")), field(tr("Visible to"), who), picks, note);
+  const show = () => { more.hidden = !revealed.checked; picks.hidden = !who.value || !boxes.length; note.hidden = !who.value; };
+  revealed.onchange = who.onchange = show;
+  show();
+  dialog(one ? tr("Who can see {name}?", { name: one.name }) : trn(list.length, "Who can see {n} entry?", "Who can see {n} entries?"), [revealedRow, more], tr("Save"), async () => {
+    const audience = who.value ? boxes.filter((b) => b.box.checked).map((b) => b.e.id) : null;
+    if (revealed.checked && audience && !audience.length) throw new Error(tr("Tick at least one character."));
+    await api("PUT", `/campaigns/${campaign}/visibility`, { ids: list.map((e) => e.id), revealed: revealed.checked, introduced: introduced.checked, audience });
+    await load();
+  });
+}
+
 function relationDialog(r) {
   const options = () => graph.entities.map((e) => h("option", { value: e.id }, `${e.name} (${typeName(e)})`));
   const from = h("select", { disabled: !!r.id }, options()), to = h("select", { disabled: !!r.id }, options());
   from.value = r.from;
   to.value = r.to ?? graph.entities.find((e) => e.id !== r.from)?.id ?? "";
-  const word = h("b", {}), slider = h("input", { type: "range", min: -3, max: 3, step: 1, value: r.attitude ?? 0 });
-  const show = () => { word.textContent = tr(FEELINGS[slider.value]); word.style.color = COLORS[slider.value]; };
-  slider.oninput = show;
-  show();
+  const { slider, row } = feeling(r.attitude ?? 0);
   const label = h("input", { value: r.label || "", placeholder: tr("owes a life debt"), maxLength: 120 });
   const notes = h("textarea", { value: r.gm_notes || "" });
   const [revealed, revealedRow] = check(tr("Players can see this relation"), r.revealed || false);
@@ -1152,7 +1262,7 @@ function relationDialog(r) {
   };
   revealed.onchange = from.onchange = to.onchange = explain;
   explain();
-  dialog(r.id ? tr("Edit relation") : tr("Add a relation"), [field(tr("Who"), from), field(tr("Sees"), to), field(h("span", {}, tr("As:"), " ", word), slider),
+  dialog(r.id ? tr("Edit relation") : tr("Add a relation"), [field(tr("Who"), from), field(tr("Sees"), to), row,
     field(tr("In a few words"), label), field(tr("GM notes, never shown to players"), notes), revealedRow, also,
     r.id && h("div", { className: "row" }, h("button", { type: "button", className: "danger", onclick: act(async () => {
       await api("DELETE", `/campaigns/${campaign}/relations/${r.id}`); $("#dialog").close(); await load();
@@ -1170,14 +1280,16 @@ function playerViewDialog(id) {
   who.value = id ?? "";
   const info = h("p", { className: "soft" });
   const reveal = h("button", { type: "button", className: "quiet" });
-  const count = () => {
+  const count = async () => {
     const own = +who.value;
+    const seen = await api("GET", `/campaigns/${campaign}/graph?player=true${own ? "&character=" + own : ""}`);
+    if (own !== +who.value) return;
     const all = graph.relations.filter((r) => !own || r.from === own || r.to === own);
     const waiting = (r) => blockers(r).filter((e) => e.id !== own);
-    const open = all.filter((r) => r.revealed && !waiting(r).length);
+    const open = seen.relations;
     const hidden = [...new Set(all.filter((r) => r.revealed).flatMap(waiting))];
     info.textContent = tr("Visible relations: {n} of {total}.", { n: open.length, total: all.length }) +
-      (hidden.length ? " " + tr("Some are switched on for players, but these are still hidden: {names}.", { names: hiddenNames(hidden) }) : open.length < all.length ? " " + tr("The others are switched off for players.") : "");
+      (hidden.length ? " " + tr("Some are switched on for players, but these are still hidden: {names}.", { names: hiddenNames(hidden) }) : open.length < all.length ? " " + tr("The others are switched off for players, limited to certain characters, or wait for a player to decide.") : "");
     reveal.hidden = !hidden.length;
     reveal.textContent = tr("Reveal {names}", { names: hiddenNames(hidden) });
     reveal.onclick = act(async () => {
@@ -1186,11 +1298,11 @@ function playerViewDialog(id) {
         for (const e of hidden) await api("PUT", `/campaigns/${campaign}/entities/${e.id}`, { ...e, revealed: true });
         await load();
       } finally { reveal.disabled = false; }
-      count();
+      await count();
     });
   };
-  who.onchange = count;
-  count();
+  who.onchange = act(count);
+  act(count)();
   dialog(tr("Player view"), [h("p", {}, (local ? tr("Opens a separate window that is safe to share.") : tr("Opens a separate tab that is safe to share.")) + " " + tr("It never contains GM notes or anything hidden, and it follows your changes.")),
     field(tr("Seen by"), who), info, reveal], tr("Open"), async () => {
     const url = `/?view=player&campaign=${campaign}${who.value && "&character=" + who.value}`;
@@ -1208,7 +1320,9 @@ function campaignDialog() {
 }
 
 async function settingsDialog() {
-  if (!me.gm) return dialog(tr("Settings"), [h("section", {}, h("h3", {}, tr("Language")), languagePicker()), accountSection(), await aboutSection()], null, null, true);
+  const accounts = !local && (me.gm || me.admin) && h("section", {}, h("h3", {}, tr("Player accounts")), h("p", { className: "soft" }, tr("Players log in with their own name and password and see only what you reveal.")),
+    h("div", { className: "row" }, h("button", { type: "button", className: "quiet", onclick: act(playersDialog) }, tr("Manage player accounts"))));
+  if (!me.gm) return dialog(tr("Settings"), [h("section", {}, h("h3", {}, tr("Language")), languagePicker()), accountSection(), accounts, await aboutSection()], null, null, true);
   const list = await api("GET", "/campaigns");
   const row = (c) => {
     const name = h("input", { value: c.name, maxLength: 200 });
@@ -1244,8 +1358,7 @@ async function settingsDialog() {
       h("p", { className: "soft" }, tr("Export saves the campaigns you choose as one .cognicon file, with pictures, folders, relations and GM notes. Import adds everything in such a file as new campaigns.")),
       h("div", { className: "row halves" }, list.length > 0 && h("button", { type: "button", className: "save", onclick: () => exportDialog(list) }, h("i"), tr("Export campaigns")), pick, file)),
     !local && accountSection(),
-    !local && h("section", {}, h("h3", {}, tr("Player accounts")), h("p", { className: "soft" }, tr("Players log in with their own name and password and see only what you reveal.")),
-      h("div", { className: "row" }, h("button", { type: "button", className: "quiet", onclick: act(playersDialog) }, tr("Manage player accounts")))),
+    accounts,
     await aboutSection()], null, null, true);
 }
 
@@ -1379,6 +1492,7 @@ function importDialog() {
   live.onchange = () => { folderPart.hidden = live.checked; livePart.hidden = !live.checked; };
   dialog(tr("Import from Foundry"), [
     h("p", { className: "soft" }, tr("Your Foundry data is only read, never changed. Importing again updates names and folders and keeps your notes and relations.")),
+    !me.gm && h("p", {}, tr("Careful: the next list shows the names of everything in this Foundry world, including things players should not know.")),
     liveRow, folderPart, livePart], tr("Choose what to import"), async () => {
     let route = "import", source;
     if (live.checked) {
@@ -1439,15 +1553,18 @@ async function start() {
   if (state.needs_setup) return setupGate();
   if (!me) return loginGate();
   if (me.must_change) return ownPasswordGate();
-  if (me.gm && !me.two_factor) return twoFactorGate();
+  if ((me.gm || me.admin) && !me.two_factor) return twoFactorGate();
   if (shared) {
-    me = { ...me, gm: false };
+    me = { ...me, gm: false, admin: false };
     campaign = shared.campaign;
     document.body.classList.add("shared");
   }
   $("#gate").hidden = true;
   $("#table").hidden = false;
   document.querySelectorAll(".gm").forEach((b) => (b.hidden = !me.gm || (local && b.classList.contains("hosted"))));
+  // The admin keeps the import without the GM role.
+  $("#import").hidden = !me.gm && !me.admin;
+  marked.clear();
   $("#logout").hidden = local || !!shared;
   $("#settings").hidden = !!shared;
   document.body.classList.toggle("hosted-mode", !local);
@@ -1502,10 +1619,18 @@ $("#arrange").onclick = act(async () => {
 });
 // Players see new reveals without reloading.
 setInterval(async () => {
-  if (!me || me.gm || $("#dialog").open || document.hidden || holding || !$("#gate").hidden) return;
+  if (!me || $("#dialog").open || document.hidden || holding || !$("#gate").hidden) return;
+  if (me.gm) {
+    if (!campaign || drag || marked.size > 1 || $("#menu").matches(":popover-open")) return;
+    const asked = campaign, news = await api("GET", graphPath()).catch(() => null);
+    if (news && !news.gm) return start().catch(() => {});
+    if (news && asked === campaign && !$("#dialog").open && !holding && !drag && JSON.stringify([news.relations, news.notes]) !== JSON.stringify([graph.relations, graph.notes])) await load().catch(() => {});
+    return;
+  }
   if (!campaign) return start().catch(() => {});
   const next = await api("GET", graphPath()).catch(() => null);
   if (!next || holding || JSON.stringify(next) === last) return;
+  if (!shared && next.gm) return start().catch(() => {});
   // The GM linked or unlinked a character, so the list of campaigns can differ too.
   if (JSON.stringify(next.own) !== JSON.stringify(graph.own)) return start().catch(() => {});
   load(ownCharacters().length > 0 && !Object.keys(mine.places).length);

@@ -24,6 +24,9 @@ const MAX_PER_ACCOUNT: usize = 100;
 pub struct User {
     pub id: i64,
     pub name: String,
+    /// The first account. It manages the others and can never be deleted.
+    pub admin: bool,
+    /// Has the GM role, which the admin gives and takes. Needs two-factor login to count.
     pub gm: bool,
     pub two_factor: bool,
     /// The GM set this password, so the player must choose their own first.
@@ -117,6 +120,11 @@ impl Auth {
         if !current {
             db.execute_batch("ALTER TABLE users ADD COLUMN must_change INTEGER NOT NULL DEFAULT 0")?;
         }
+        // Added in 0.12. The column `gm` marks the admin, `game_master` who has the GM role.
+        let current: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('users') WHERE name='game_master')", [], |r| r.get(0))?;
+        if !current {
+            db.execute_batch("BEGIN; ALTER TABLE users ADD COLUMN game_master INTEGER NOT NULL DEFAULT 0; UPDATE users SET game_master=gm; COMMIT;")?;
+        }
         Ok(Self {
             db: Mutex::new(db),
             failures: Mutex::default(),
@@ -133,14 +141,14 @@ impl Auth {
         Ok(self.db().query_row("SELECT EXISTS(SELECT 1 FROM users)", [], |r| r.get(0))?)
     }
 
-    pub async fn create_user(&self, name: &str, password: &str, gm: bool) -> Result<i64> {
+    pub async fn create_user(&self, name: &str, password: &str, admin: bool) -> Result<i64> {
         let name = name.trim();
         check_account(name, password)?;
         let hash = self.hash(password).await?;
         let db = self.db();
         // The first account and only the first is created by setup.
-        let sql = if gm {
-            "INSERT INTO users(name,hash,gm) SELECT ?1,?2,1 WHERE NOT EXISTS(SELECT 1 FROM users)"
+        let sql = if admin {
+            "INSERT INTO users(name,hash,gm,game_master) SELECT ?1,?2,1,1 WHERE NOT EXISTS(SELECT 1 FROM users)"
         } else {
             "INSERT INTO users(name,hash,gm,must_change) VALUES(?1,?2,0,1)"
         };
@@ -151,8 +159,8 @@ impl Auth {
 
     pub fn users(&self) -> Result<Vec<User>> {
         let db = self.db();
-        let mut q = db.prepare("SELECT id,name,gm,totp IS NOT NULL,must_change FROM users ORDER BY name")?;
-        let rows = q.query_map([], |r| Ok(User { id: r.get(0)?, name: r.get(1)?, gm: r.get(2)?, two_factor: r.get(3)?, must_change: r.get(4)? }))?;
+        let mut q = db.prepare("SELECT id,name,gm,totp IS NOT NULL,must_change,game_master FROM users ORDER BY name")?;
+        let rows = q.query_map([], |r| Ok(User { id: r.get(0)?, name: r.get(1)?, admin: r.get(2)?, two_factor: r.get(3)?, must_change: r.get(4)?, gm: r.get(5)? }))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -205,7 +213,12 @@ impl Auth {
         Ok(tx.commit()?)
     }
 
-    /// For players only: the GM account always needs a second factor.
+    pub fn set_gm(&self, id: i64, gm: bool) -> Result<()> {
+        ensure!(self.db().execute("UPDATE users SET game_master=?2 WHERE id=?1", params![id, gm])? == 1, "player not found");
+        Ok(())
+    }
+
+    /// Not for the admin, who always needs a second factor.
     pub fn switch_off_two_factor(&self, id: i64) -> Result<()> {
         let found = self.db().execute("UPDATE users SET totp=NULL,pending_totp=NULL WHERE id=?1 AND gm=0", [id])?;
         ensure!(found == 1, "player not found");
@@ -282,10 +295,10 @@ impl Auth {
         Ok(self
             .db()
             .query_row(
-                "SELECT u.id,u.name,u.gm,u.totp IS NOT NULL,u.must_change FROM sessions s JOIN users u ON u.id=s.user
+                "SELECT u.id,u.name,u.gm,u.totp IS NOT NULL,u.must_change,u.game_master FROM sessions s JOIN users u ON u.id=s.user
                  WHERE s.token=?1 AND s.expires>?2",
                 params![digest(token), now()],
-                |r| Ok(User { id: r.get(0)?, name: r.get(1)?, gm: r.get(2)?, two_factor: r.get(3)?, must_change: r.get(4)? }),
+                |r| Ok(User { id: r.get(0)?, name: r.get(1)?, admin: r.get(2)?, two_factor: r.get(3)?, must_change: r.get(4)?, gm: r.get(5)? }),
             )
             .optional()?)
     }

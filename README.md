@@ -8,6 +8,12 @@ On the GM's map, a pale ring or a dashed line means it is hidden from players. E
 
 **Player view** opens a separate window (a tab in the hosted version) for the whole party or one player character. The server only sends it what is revealed, so it is safe to share on screen. A character's own entry is always shown there, their relations only when revealed. Revealing a relation also reveals both entries; hiding an entry later hides its relations again.
 
+**Show to players…**, in an entry's details or right-click menu, also for several entries at once, sets who sees it: everyone or only certain characters. The view of the whole party only shows what everyone may see. **Also show it before there is a relation** puts an entry in a character's view without any relation. What it feels about that character then stays back until the player has decided how their character feels about it, and is only shown if that relation is switched on for players.
+
+Players decide how their own characters see everyone they can see, and whether other players may know. The GM always sees it, marked as chosen by the player. In the hosted version this needs a linked character; in the desktop app, use the player view of a character. A player's choice replaces what the GM had set; a hidden setting is kept in the GM notes.
+
+In the hosted version players can write **notes** on everything they can see. A private note is only for them and the GM; a public one also shows everyone else who can see the entry, with the name of its author. Only the author can change a note, and the GM can delete it. Campaign files include notes, but only with the author's name, as accounts stay on their server.
+
 Players can drag things around to read crowded lines, and right-click (or hold a finger on) an entry to hide it on their own map. **Hidden** brings entries back and **Reset layout** returns to the GM's arrangement. This is remembered in that browser only and never changes the GM's map or anyone else's.
 
 ## Folders and categories
@@ -49,7 +55,9 @@ Windows, macOS and Linux packages are also built by `.github/workflows/build.yml
 
 Open `https://<server>:8443`, enter the setup code and scan the QR code with an authenticator app. 
 
-**Accounts.** The GM adds players under Settings, Player accounts, with a temporary password, and can reset passwords, switch off two-factor login for a lost phone, or delete accounts there. Players choose their own password at the first login. Everyone can change their password and use two-factor login under Settings, My account; the GM account requires it.
+**Accounts.** The first account is the admin and starts as GM. The admin adds players under Settings, Player accounts, with a temporary password, and can reset passwords, switch off two-factor login for a lost phone, or delete accounts there. Players choose their own password at the first login. Everyone can change their password and use two-factor login under Settings, My account; GM and admin accounts require it.
+
+**Handing over the GM role.** In the same list the admin can make other players GM, also several at once. A new GM sees and edits everything and can import from Foundry, but only the admin manages accounts; other GMs can only link characters there. The role counts once the new GM has two-factor login. The admin can give up their own GM role and then sees only what players see, while keeping accounts and the Foundry import. Its list shows the names of everything in the Foundry world. The admin can take the role back at any time.
 
 **Link characters**, in the same list, limits a player to their own characters: they see those, their revealed relations and whoever is at the other end, and only campaigns they have a character in. A player can have several, such as a second form. Without a link they see everything you revealed. If their characters are deleted they see nothing until you link another. Links belong to the server and are not part of campaign files.
 
@@ -78,7 +86,7 @@ Entries deleted in Foundry stay on the map. Foundry's built-in icons are only av
 ## Security
 
 - TLS 1.3 with the X25519MLKEM768 hybrid key exchange. Certificates still use classical signatures, as browsers do not accept post-quantum ones yet.
-- Passwords are stored only as salted Argon2id hashes and session tokens only as SHA-256 hashes. Two-factor login is required for the GM and optional for players. Logins are throttled.
+- Passwords are stored only as salted Argon2id hashes and session tokens only as SHA-256 hashes. Two-factor login is required for GMs and the admin and optional for players. Logins are throttled.
 - The keys for two-factor login are stored readable, because the server needs them to check codes. Protect the `data` volume and its backups.
 - The server removes hidden entries, hidden relations, GM notes, folders and alignment before anything is sent to a player.
 - Data on disk is not encrypted. Use disk encryption on the server if you need that.
